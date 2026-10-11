@@ -73,7 +73,10 @@ class Config:
             dry_run_dir=os.environ.get("PTOUCH_DRY_RUN_DIR", cls.dry_run_dir),
             max_copies=_num("PTOUCH_MAX_COPIES", cls.max_copies, int),
             max_text=_num("PTOUCH_MAX_TEXT", cls.max_text, int),
-            allowed_hosts=os.environ.get("PTOUCH_ALLOWED_HOSTS", cls.allowed_hosts),
+            # Blank means "unset", not "allow nothing" -- an empty allowlist
+            # would re-enable rebinding protection and 421 every MCP request.
+            allowed_hosts=os.environ.get("PTOUCH_ALLOWED_HOSTS", "").strip()
+            or cls.allowed_hosts,
             listen_host=os.environ.get("PTOUCH_LISTEN_HOST", cls.listen_host),
             port=_num("PTOUCH_PORT", cls.port, int),
         )

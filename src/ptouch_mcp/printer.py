@@ -7,7 +7,9 @@ is in use.
 
 from __future__ import annotations
 
+import itertools
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -69,6 +71,7 @@ class Status:
     transport: str
     tape_mm: float
     supported_tape_mm: list[float] = field(default_factory=list)
+    busy: bool = False
     detail: str = ""
 
     def as_dict(self) -> dict:
@@ -78,6 +81,7 @@ class Status:
             "transport": self.transport,
             "tape_mm": self.tape_mm,
             "supported_tape_mm": self.supported_tape_mm,
+            "busy": self.busy,
             "detail": self.detail,
         }
 
@@ -163,6 +167,9 @@ class Backend:
         )
 
 
+_DRY_RUN_SEQ = itertools.count(1)
+
+
 class DryBackend(Backend):
     """Writes what would have been printed. Touches no hardware."""
 
@@ -183,7 +190,10 @@ class DryBackend(Backend):
 
     def emit(self, built: BuiltLabel, copies: int, another) -> list[str]:
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
+        # A second-resolution stamp alone collides: two callers in the same second
+        # overwrite each other, and the first response then names a file holding
+        # someone else's label.
+        stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{next(_DRY_RUN_SEQ):04d}"
         png = built.png()
         files = []
         for n in range(1, copies + 1):
@@ -199,6 +209,9 @@ class HardwareBackend(Backend):
     def __init__(self, cfg: Config) -> None:
         super().__init__(cfg)
         self.transport = cfg.transport
+        # The printer accepts one session at a time, and FastAPI runs these sync
+        # endpoints in a thread pool, so two callers really can arrive at once.
+        self._lock = threading.Lock()
 
     def _new_connection(self):
         if self.cfg.transport == "network":
@@ -209,7 +222,7 @@ class HardwareBackend(Backend):
             ), f"{self.cfg.host}:{self.cfg.network_port}"
         return ConnectionUSB(), "USB"
 
-    def _connect(self) -> tuple[LabelPrinter, object]:
+    def _connect(self, retries: int | None = None) -> tuple[LabelPrinter, object]:
         """Open a connection, retrying a busy printer.
 
         These printers accept exactly one session at a time. A job that just
@@ -221,8 +234,9 @@ class HardwareBackend(Backend):
         __init__ calls connect() and writes the initialisation commands -- so it has
         to happen inside the try, and must not be followed by a second connect().
         """
+        attempts = max(1, self.cfg.connect_retries if retries is None else retries)
         delay, last = 0.5, None
-        for attempt in range(1, max(1, self.cfg.connect_retries) + 1):
+        for attempt in range(1, attempts + 1):
             conn, where = self._new_connection()
             try:
                 return self.print_model(conn), conn
@@ -236,44 +250,58 @@ class HardwareBackend(Backend):
             except PTOUCH_ERRORS as exc:
                 conn.close()
                 last = exc
-                if attempt < self.cfg.connect_retries:
+                if attempt < attempts:
                     log.info(
                         "printer busy on %s (attempt %d/%d): %s; retrying in %.1fs",
-                        where, attempt, self.cfg.connect_retries, exc, delay,
+                        where, attempt, attempts, exc, delay,
                     )
                     time.sleep(delay)
                     delay *= 2
         raise PrinterError(
-            f"cannot reach the printer on {where} after {self.cfg.connect_retries} "
+            f"cannot reach the printer on {where} after {attempts} "
             f"attempts: {last}. These printers accept one connection at a time -- "
             "check nothing else (P-touch Editor, another print job) is holding it."
         )
 
+    def _status(self, connected: bool, detail: str, busy: bool = False) -> Status:
+        return Status(
+            connected=connected,
+            model=self.cfg.model,
+            transport=self.transport,
+            tape_mm=self.cfg.tape_mm,
+            supported_tape_mm=self.supported_tape_mm,
+            busy=busy,
+            detail=detail,
+        )
+
     def status(self) -> Status:
+        """Report reachability without competing with a job for the socket.
+
+        A status check during a print used to lose the race for the printer's
+        single session, retry through its whole backoff, and then report the
+        printer unreachable -- so anything polling this flapped to unavailable
+        every time a label printed. If a job holds the lock, say so instead.
+        """
+        if not self._lock.acquire(blocking=False):
+            return self._status(True, "printing", busy=True)
         try:
-            printer, conn = self._connect()
+            # A probe, not a job: fail fast rather than working through the full
+            # retry schedule while someone waits on an HTTP response.
+            printer, conn = self._connect(retries=1)
         except PrinterError as exc:
-            return Status(
-                connected=False,
-                model=self.cfg.model,
-                transport=self.transport,
-                tape_mm=self.cfg.tape_mm,
-                supported_tape_mm=self.supported_tape_mm,
-                detail=str(exc),
-            )
+            return self._status(False, str(exc))
+        finally:
+            self._lock.release()
         try:
-            return Status(
-                connected=True,
-                model=self.cfg.model,
-                transport=self.transport,
-                tape_mm=self.cfg.tape_mm,
-                supported_tape_mm=self.supported_tape_mm,
-                detail="printer reachable",
-            )
+            return self._status(True, "printer reachable")
         finally:
             conn.close()
 
     def emit(self, built: BuiltLabel, copies: int, another) -> list[str]:
+        with self._lock:
+            return self._emit_locked(built, copies, another)
+
+    def _emit_locked(self, built: BuiltLabel, copies: int, another) -> list[str]:
         printer, conn = self._connect()
         try:
             if self.cfg.precut:

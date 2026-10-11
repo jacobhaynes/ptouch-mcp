@@ -56,6 +56,10 @@ def do_render(text: str, tape_mm: float | None = None, align: str = "center"):
         "width_px": built.label.image.width,
         "height_px": built.label.image.height,
         "size_mm": [round(w, 1), round(h, 1)],
+        # Along the tape a high-resolution feed packs x_scale times as many dots
+        # into the same millimetre, so the pixel and mm figures only agree once
+        # the resolution of each axis is known.
+        "dpi": [built.dpi * built.x_scale, built.dpi],
     }
     return built.png(), meta
 
@@ -78,16 +82,19 @@ def print_label(text: str, copies: int = 1, tape_mm: float | None = None) -> dic
 
 
 @mcp.tool()
-def preview_label(text: str, tape_mm: float | None = None) -> MCPImage:
+def preview_label(text: str, tape_mm: float | None = None) -> MCPImage | dict:
     """Show what a label would look like without printing it."""
-    png, _ = do_render(text, tape_mm=tape_mm)
+    try:
+        png, _ = do_render(text, tape_mm=tape_mm)
+    except (LabelError, PrinterError) as exc:
+        return {"error": str(exc)}
     return MCPImage(data=png, format="png")
 
 
 @mcp.tool()
 def printer_status() -> dict:
     """Whether the printer is reachable and what tape it expects."""
-    return backend.status().as_dict()
+    return status()
 
 
 # --- HTTP -----------------------------------------------------------------
@@ -113,7 +120,16 @@ def healthz() -> dict:
 
 @app.get("/status")
 def status() -> dict:
-    return backend.status().as_dict()
+    try:
+        return backend.status().as_dict()
+    except Exception as exc:  # noqa: BLE001 - this endpoint exists to report trouble
+        log.exception("status check failed")
+        return {
+            "connected": False,
+            "model": cfg.model,
+            "transport": cfg.transport,
+            "detail": f"{type(exc).__name__}: {exc}",
+        }
 
 
 @app.post("/print")
@@ -139,6 +155,7 @@ def preview_endpoint(req: LabelRequest) -> Response:
         headers={
             "X-Label-Tape-Mm": str(meta["tape_mm"]),
             "X-Label-Size-Px": f"{meta['width_px']}x{meta['height_px']}",
+            "X-Label-Dpi": f"{meta['dpi'][0]}x{meta['dpi'][1]}",
             "X-Label-Size-Mm": f"{meta['size_mm'][0]}x{meta['size_mm'][1]}",
         },
     )

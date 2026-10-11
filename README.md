@@ -71,7 +71,7 @@ cannot pass through USB at all.
 | --- | --- | --- |
 | `POST` | `/print` | `{"text": "...", "copies": 1, "tape_mm": null, "align": "center"}` |
 | `POST` | `/preview` | Same body. Returns `image/png`; prints nothing. |
-| `GET` | `/status` | Printer reachable, model, tape widths it accepts. |
+| `GET` | `/status` | Printer reachable, model, tape widths it accepts, and whether a job is in flight (`busy`). |
 | `GET` | `/healthz` | Liveness. |
 
 `text` may contain newlines for multi-line labels.
@@ -135,6 +135,10 @@ All via environment; see [`.env.example`](.env.example).
 | `PTOUCH_FONT` | — | Font path, or an alias: `helsinki`, `helsinki-narrow`, … |
 | `PTOUCH_CONNECT_RETRIES` | `4` | These printers take one session at a time; a busy socket is transient. |
 | `PTOUCH_ALLOWED_HOSTS` | `*` | Host headers the MCP endpoint accepts. The SDK otherwise allows only localhost. |
+
+`/status` never competes with a print for the printer's single session: while a job
+is running it answers `busy: true` immediately rather than timing out and claiming
+the printer is unreachable. Poll it as often as you like.
 | `PTOUCH_MAX_COPIES` | `20` | Ceiling on a single request. |
 | `PTOUCH_MAX_TEXT` | `200` | Ceiling on label text length. |
 | `PTOUCH_PORT` | `8080` | Listen port. |

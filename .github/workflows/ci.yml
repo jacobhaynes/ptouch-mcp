@@ -35,6 +35,9 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
+    # The image must not publish when the unit tests fail. Without this the two
+    # jobs run in parallel and :latest ships from a red build.
+    needs: test
     permissions:
       contents: read
       packages: write

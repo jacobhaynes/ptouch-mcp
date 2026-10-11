@@ -98,6 +98,9 @@ MAX_FILL = 0.80
 # runs right to the edge (which multi-line labels otherwise do).
 EDGE_GUARD_PX = 2
 
+# Below this the type is not worth printing; we refuse rather than shrink further.
+MIN_PT = 6
+
 
 class LabelError(ValueError):
     """The label could not be built. The message is safe to show a user."""
@@ -192,8 +195,6 @@ def render_text(
         tall = render_text(lines, height_px * x_scale, font_path, align, pad_px * x_scale)
         return tall.resize((tall.width, height_px), Image.LANCZOS)
 
-    probe = ImageDraw.Draw(Image.new("1", (1, 1)))
-
     def layout(size: int):
         font = ImageFont.truetype(font_path, size)
         ascent, _ = font.getmetrics()
@@ -208,7 +209,7 @@ def render_text(
 
     # Largest size whose ink still fits the printable height, edge guard included.
     usable = height_px - 2 * EDGE_GUARD_PX
-    lo, hi, best = 6, max(8, int(height_px * MAX_FILL)), 6
+    lo, hi, best = MIN_PT, max(MIN_PT + 2, int(height_px * MAX_FILL)), None
     while lo <= hi:
         mid = (lo + hi) // 2
         *_, ink_top, ink_bottom, _ = layout(mid)
@@ -216,6 +217,17 @@ def render_text(
             best, lo = mid, mid + 1
         else:
             hi = mid - 1
+
+    if best is None:
+        # Nothing fits, even at the smallest legible size. Rendering anyway would
+        # draw the overflowing lines outside the image and lose them silently --
+        # eight lines on 3.5mm tape came out identical to three.
+        *_, ink_top, ink_bottom, _ = layout(MIN_PT)
+        raise LabelError(
+            f"{len(lines)} lines do not fit {height_px} printable dots even at "
+            f"{MIN_PT}pt (needs {ink_bottom - ink_top}). Use fewer lines, shorter "
+            "text, or wider tape."
+        )
 
     font, ascent, advance, boxes, width, cap_top, ink_bottom, baseline_last = layout(best)
 

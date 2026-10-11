@@ -107,56 +107,60 @@ def test_network_transport_requires_an_address():
     assert "PTOUCH_HOST_ADDR" in backend.status().detail
 
 
-def test_a_busy_printer_is_retried_before_giving_up(monkeypatch):
-    """These printers take one session at a time, so a busy socket is transient."""
+def _hardware(**kw):
     from ptouch_mcp.config import Config
     from ptouch_mcp.printer import make_backend
 
-    backend = make_backend(
-        Config(
-            backend="hardware",
-            transport="network",
-            model="PT-P750W",
-            host="127.0.0.1",
-            network_port=_closed_port(),
-            connect_retries=3,
-        )
+    kw.setdefault("host", "127.0.0.1")
+    kw.setdefault("network_port", _closed_port())
+    return make_backend(
+        Config(backend="hardware", transport="network", model="PT-P750W", **kw)
     )
+
+
+def test_a_busy_printer_is_retried_before_giving_up(monkeypatch):
+    """These printers take one session at a time, so a busy socket is transient."""
+    backend = _hardware(connect_retries=3)
     monkeypatch.setattr("ptouch_mcp.printer.time.sleep", lambda _: None)
 
     attempts = []
     real = backend._new_connection
+    monkeypatch.setattr(backend, "_new_connection", lambda: (attempts.append(1), real())[1])
 
-    def counting():
-        attempts.append(1)
-        return real()
-
-    monkeypatch.setattr(backend, "_new_connection", counting)
-    st = backend.status()
-    assert st.connected is False
+    with pytest.raises(Exception) as exc:
+        backend.print("x", copies=1, tape_mm=12, align="center")
     assert len(attempts) == 3
-    assert "accept one connection at a time" in st.detail
+    assert "accept one connection at a time" in str(exc.value)
 
 
-def _backend(**kw):
-    from ptouch_mcp.config import Config
-    from ptouch_mcp.printer import make_backend
+def test_status_probes_once_instead_of_working_through_the_retries(monkeypatch):
+    """Status is a probe: a caller is waiting on it, so it must not stall."""
+    backend = _hardware(connect_retries=5)
+    monkeypatch.setattr("ptouch_mcp.printer.time.sleep", lambda _: None)
 
-    return make_backend(Config(backend="dry", model=kw.pop("model", "PT-P750W"), **kw))
+    attempts = []
+    real = backend._new_connection
+    monkeypatch.setattr(backend, "_new_connection", lambda: (attempts.append(1), real())[1])
 
-
-def test_half_cut_follows_the_printer_when_unset():
-    assert _backend().half_cut is True                      # P750W can half cut
-    assert _backend(model="PT-P710BT").half_cut is False    # P710BT cannot
-
-
-def test_half_cut_can_be_turned_off_explicitly():
-    assert _backend(half_cut=False).half_cut is False
+    assert backend.status().connected is False
+    assert len(attempts) == 1
 
 
-def test_half_cut_cannot_be_forced_on_a_printer_that_lacks_it():
-    """The P710BT ignores the command, which would silently yield one uncut strip."""
-    assert _backend(model="PT-P710BT", half_cut=True).half_cut is False
+def test_status_reports_busy_rather_than_unreachable_during_a_print():
+    """A print holds the printer's only session.
+
+    Competing for it made status report the printer unreachable every time a
+    label printed, which anything polling would see as the device flapping.
+    """
+    backend = _hardware()
+    backend._lock.acquire()
+    try:
+        st = backend.status()
+    finally:
+        backend._lock.release()
+    assert st.connected is True
+    assert st.busy is True
+    assert st.detail == "printing"
 
 
 def test_mcp_endpoint_answers_for_non_localhost_host_headers():
@@ -195,3 +199,24 @@ def test_mcp_endpoint_answers_for_non_localhost_host_headers():
             )
             assert resp.status_code != 421, f"Host {host!r} rejected; MCP unreachable over a LAN"
             assert resp.status_code < 400, f"Host {host!r} -> {resp.status_code}"
+
+
+def _dry(**kw):
+    from ptouch_mcp.config import Config
+    from ptouch_mcp.printer import make_backend
+
+    return make_backend(Config(backend="dry", model=kw.pop("model", "PT-P750W"), **kw))
+
+
+def test_half_cut_follows_the_printer_when_unset():
+    assert _dry().half_cut is True                      # P750W can half cut
+    assert _dry(model="PT-P710BT").half_cut is False    # P710BT cannot
+
+
+def test_half_cut_can_be_turned_off_explicitly():
+    assert _dry(half_cut=False).half_cut is False
+
+
+def test_half_cut_cannot_be_forced_on_a_printer_that_lacks_it():
+    """The P710BT ignores the command, which would silently yield one uncut strip."""
+    assert _dry(model="PT-P710BT", half_cut=True).half_cut is False

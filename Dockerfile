@@ -30,7 +30,9 @@ ENV PATH="/opt/venv/bin:$PATH" \
 
 EXPOSE 8080
 
+# Follows PTOUCH_PORT: hardcoding 8080 marked a working container unhealthy the
+# moment anyone moved the port to avoid a clash.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status==200 else 1)"
+  CMD python -c "import os,urllib.request,sys; p=os.environ.get('PTOUCH_PORT','8080'); sys.exit(0 if urllib.request.urlopen(f'http://127.0.0.1:{p}/healthz', timeout=3).status==200 else 1)"
 
 CMD ["ptouch-mcp"]
