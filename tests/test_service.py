@@ -119,14 +119,23 @@ def _hardware(**kw):
 
 
 def test_a_busy_printer_is_retried_before_giving_up(monkeypatch):
-    """These printers take one session at a time, so a busy socket is transient."""
+    """A timeout means something holds the printer's single session: retry.
+
+    Simulated rather than using a closed port, because a refused connection is
+    now deliberately treated as a dead printer and not retried.
+    """
+    from ptouch import PrinterTimeoutError
+
     backend = _hardware(connect_retries=3)
     monkeypatch.setattr("ptouch_mcp.printer.time.sleep", lambda _: None)
 
     attempts = []
-    real = backend._new_connection
-    monkeypatch.setattr(backend, "_new_connection", lambda: (attempts.append(1), real())[1])
 
+    def busy(_conn):
+        attempts.append(1)
+        raise PrinterTimeoutError("timed out after 5.0s")
+
+    monkeypatch.setattr(backend, "print_model", busy)
     with pytest.raises(Exception) as exc:
         backend.print("x", copies=1, tape_mm=12, align="center")
     assert len(attempts) == 3
@@ -135,15 +144,20 @@ def test_a_busy_printer_is_retried_before_giving_up(monkeypatch):
 
 def test_status_probes_once_instead_of_working_through_the_retries(monkeypatch):
     """Status is a probe: a caller is waiting on it, so it must not stall."""
+    from ptouch import PrinterTimeoutError
+
     backend = _hardware(connect_retries=5)
     monkeypatch.setattr("ptouch_mcp.printer.time.sleep", lambda _: None)
 
     attempts = []
-    real = backend._new_connection
-    monkeypatch.setattr(backend, "_new_connection", lambda: (attempts.append(1), real())[1])
 
+    def busy(_conn):
+        attempts.append(1)
+        raise PrinterTimeoutError("timed out after 5.0s")
+
+    monkeypatch.setattr(backend, "print_model", busy)
     assert backend.status().connected is False
-    assert len(attempts) == 1
+    assert len(attempts) == 1, "status must not work through the whole retry schedule"
 
 
 def test_status_reports_busy_rather_than_unreachable_during_a_print():
@@ -220,3 +234,22 @@ def test_half_cut_can_be_turned_off_explicitly():
 def test_half_cut_cannot_be_forced_on_a_printer_that_lacks_it():
     """The P710BT ignores the command, which would silently yield one uncut strip."""
     assert _dry(model="PT-P710BT", half_cut=True).half_cut is False
+
+
+def test_an_unreachable_printer_is_not_retried_as_if_it_were_busy(monkeypatch):
+    """Refused/no-route means the printer is off, not that something holds it.
+
+    Retrying cannot help, and the full schedule turned a sleeping printer into a
+    13-second wait with advice to hunt for a competing print job.
+    """
+    backend = _hardware(connect_retries=4)
+    monkeypatch.setattr("ptouch_mcp.printer.time.sleep", lambda _: None)
+
+    attempts = []
+    real = backend._new_connection
+    monkeypatch.setattr(backend, "_new_connection", lambda: (attempts.append(1), real())[1])
+
+    st = backend.status()
+    assert st.connected is False
+    assert len(attempts) == 1, "a refused connection must not be retried"
+    assert "powered off or asleep" in st.detail

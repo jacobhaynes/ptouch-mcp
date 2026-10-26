@@ -19,6 +19,7 @@ from ptouch import (
     ConnectionUSB,
     LabelPrinter,
     PrinterConnectionError,
+    PrinterNetworkError,
     PrinterNotFoundError,
     PrinterPermissionError,
     PrinterTimeoutError,
@@ -227,8 +228,12 @@ class HardwareBackend(Backend):
 
         These printers accept exactly one session at a time. A job that just
         finished, or P-touch Editor sitting open on someone's desktop, holds the
-        socket and every other attempt times out. That is transient, so retry
-        rather than fail the request.
+        socket and every other attempt *times out*. That is transient, so retry.
+
+        A refusal, a DNS failure or no route is a different thing entirely: the
+        printer is off, asleep or not at that address. Retrying cannot help, and
+        the retry schedule turned a dead printer into a 13-second wait while
+        advising the user to go looking for a competing print job.
 
         Constructing the printer is also what opens the connection -- LabelPrinter's
         __init__ calls connect() and writes the initialisation commands -- so it has
@@ -246,6 +251,14 @@ class HardwareBackend(Backend):
                     f"{exc} On Linux, run the container with /dev/bus/usb mounted. "
                     "On macOS the kernel claims printer-class devices and libusb "
                     "cannot take them -- use PTOUCH_BACKEND=dry there."
+                ) from exc
+            except PrinterNetworkError as exc:
+                conn.close()
+                raise PrinterError(
+                    f"cannot reach the printer on {where}: {exc}. It is most likely "
+                    "powered off or asleep -- these printers have an auto power-off "
+                    "timer, settable in Brother's Printer Setting Tool -- or the "
+                    "address has changed."
                 ) from exc
             except PTOUCH_ERRORS as exc:
                 conn.close()
