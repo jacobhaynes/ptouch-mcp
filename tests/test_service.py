@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from ptouch_mcp import service
+from ptouch_mcp.printer import LabelJob
 
 
 @pytest.fixture
@@ -113,9 +114,8 @@ def _hardware(**kw):
 
     kw.setdefault("host", "127.0.0.1")
     kw.setdefault("network_port", _closed_port())
-    return make_backend(
-        Config(backend="hardware", transport="network", model="PT-P750W", **kw)
-    )
+    kw.setdefault("model", "PT-P750W")
+    return make_backend(Config(backend="hardware", transport="network", **kw))
 
 
 def test_a_busy_printer_is_retried_before_giving_up(monkeypatch):
@@ -137,7 +137,7 @@ def test_a_busy_printer_is_retried_before_giving_up(monkeypatch):
 
     monkeypatch.setattr(backend, "print_model", busy)
     with pytest.raises(Exception) as exc:
-        backend.print("x", copies=1, tape_mm=12, align="center")
+        backend.print([LabelJob("x", 1)], tape_mm=12)
     assert len(attempts) == 3
     assert "accept one connection at a time" in str(exc.value)
 
@@ -253,3 +253,164 @@ def test_an_unreachable_printer_is_not_retried_as_if_it_were_busy(monkeypatch):
     assert st.connected is False
     assert len(attempts) == 1, "a refused connection must not be retried"
     assert "powered off or asleep" in st.detail
+
+
+# --- batches ---------------------------------------------------------------
+
+
+def test_a_batch_prints_each_label_in_order(client, tmp_path):
+    body = client.post(
+        "/print", json={"labels": ["Winter Gear", "Camping", "Tools"]}
+    ).json()
+    assert body["copies"] == 3
+    assert [lbl["text"] for lbl in body["labels"]] == ["Winter Gear", "Camping", "Tools"]
+    assert len(sorted(tmp_path.glob("*.png"))) == 3
+
+
+def test_a_batch_entry_can_ask_for_several_copies(client, tmp_path):
+    body = client.post(
+        "/print", json={"labels": [{"text": "Bin A", "copies": 2}, {"text": "Bin B"}]}
+    ).json()
+    assert body["copies"] == 3
+    assert [(lbl["text"], lbl["copies"]) for lbl in body["labels"]] == [
+        ("Bin A", 2),
+        ("Bin B", 1),
+    ]
+    assert len(list(tmp_path.glob("*.png"))) == 3
+
+
+def test_a_single_label_keeps_the_response_it_always_had(client):
+    body = client.post("/print", json={"text": "Garage"}).json()
+    assert body["text"] == "Garage"
+    assert body["copies"] == 1
+    assert "width_px" in body and "size_mm" in body
+    assert "labels" not in body, "one label should not grow a batch list"
+
+
+def test_a_batch_reports_the_tape_its_chaining_saved(tmp_path):
+    """Three labels in one run cost one leader instead of three."""
+    from ptouch_mcp.printer import LEADER_MM, LabelJob
+
+    backend = _dry(dry_run_dir=str(tmp_path))      # P750W: has the half cutter
+    batch = backend.print([LabelJob(t, 1) for t in "abc"], tape_mm=12).as_dict()
+    assert batch["tape_saved_mm"] == pytest.approx(2 * LEADER_MM)
+
+    alone = backend.print([LabelJob("a", 1)], tape_mm=12).as_dict()
+    assert alone["tape_saved_mm"] == 0
+
+    # Used = what the labels measure, plus the one leader the run still pays.
+    assert batch["tape_used_mm"] > LEADER_MM
+
+
+def test_a_printer_that_cannot_half_cut_saves_nothing_on_a_batch():
+    """Without a half cutter each label needs its own feed-and-cut, leader included."""
+    backend = _dry(model="PT-P710BT")
+    assert backend.chains is False
+    assert backend.leaders(5) == 5
+    assert _dry(model="PT-P750W").leaders(5) == 1
+
+
+def test_text_and_labels_are_mutually_exclusive(client):
+    assert client.post("/print", json={"text": "a", "labels": ["b"]}).status_code == 422
+    assert client.post("/print", json={}).status_code == 422
+    assert client.post("/print", json={"labels": []}).status_code == 422
+    assert client.post("/print", json={"labels": [""]}).status_code == 422
+
+
+def test_a_run_is_capped(client):
+    resp = client.post("/print", json={"labels": ["x"] * 4, "copies": 1})
+    assert resp.status_code == 200
+    resp = client.post("/print", json={"labels": [{"text": "x", "copies": 20}] * 3})
+    assert resp.status_code == 400
+    assert "at most" in resp.json()["detail"]
+
+
+def test_a_label_that_cannot_be_built_stops_the_whole_run(client, tmp_path):
+    """Rendering happens before any tape moves, so a bad entry wastes none of it."""
+    resp = client.post(
+        "/print", json={"labels": ["fine", "\n".join("abcdefgh")], "tape_mm": 3.5}
+    )
+    assert resp.status_code == 400
+    assert list(tmp_path.glob("*.png")) == [], "nothing should have printed"
+
+
+def _recording_printer(backend, monkeypatch):
+    """Capture the cut arguments each page is sent with, printing nothing."""
+    calls = []
+
+    class FakePrinter:
+        def __init__(self, _conn):
+            pass
+
+        def precut(self, _tape):
+            calls.append(("precut",))
+
+        def print(self, _label, **kw):
+            calls.append(("print", kw["feed"], kw["auto_cut"], kw["half_cut"]))
+
+    monkeypatch.setattr(backend, "print_model", FakePrinter)
+    monkeypatch.setattr(backend, "_new_connection", lambda: (_Conn(), "fake"))
+    return calls
+
+
+class _Conn:
+    def close(self):
+        pass
+
+
+def test_a_chained_run_half_cuts_between_and_full_cuts_once_at_the_end(monkeypatch):
+    """The tape never travels back to the cutter mid-run, so no leader is remade.
+
+    Every page but the last goes out with feed off, which is what keeps the run
+    continuous; only the last one feeds out and full-cuts, freeing the strip.
+    """
+    backend = _hardware()
+    calls = _recording_printer(backend, monkeypatch)
+
+    backend.print([LabelJob("a", 1), LabelJob("b", 2)], tape_mm=12)
+
+    assert calls == [
+        ("precut",),                 # one scrap for the whole run
+        ("print", False, False, True),
+        ("print", False, False, True),
+        ("print", True, True, True),  # feed out and cut the strip free
+    ]
+
+
+def test_a_single_label_is_sent_exactly_as_it_always_was(monkeypatch):
+    """Jake's single-label output is tuned; batching must not have moved it."""
+    backend = _hardware()
+    calls = _recording_printer(backend, monkeypatch)
+
+    backend.print([LabelJob("a", 1)], tape_mm=12)
+
+    assert calls == [("precut",), ("print", True, True, True)]
+
+
+def test_without_a_half_cutter_every_label_feeds_and_cuts(monkeypatch):
+    """One long inseparable strip would be worse than paying the leader."""
+    backend = _hardware(model="PT-P710BT")
+    calls = _recording_printer(backend, monkeypatch)
+
+    backend.print([LabelJob("a", 1), LabelJob("b", 1)], tape_mm=12)
+
+    assert calls == [
+        ("precut",),
+        ("print", True, True, False),
+        ("print", True, True, False),
+    ]
+
+
+def test_a_batch_opens_one_connection_for_the_whole_run(monkeypatch):
+    backend = _hardware()
+    opened = []
+    calls = _recording_printer(backend, monkeypatch)
+    real = backend._new_connection
+    monkeypatch.setattr(
+        backend, "_new_connection", lambda: (opened.append(1), real())[1]
+    )
+
+    backend.print([LabelJob("a", 4)], tape_mm=12)
+
+    assert len(opened) == 1
+    assert sum(1 for c in calls if c[0] == "print") == 4

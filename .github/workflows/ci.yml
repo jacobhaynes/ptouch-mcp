@@ -81,6 +81,16 @@ jobs:
           grep -q '"copies": *2' /tmp/print.json
           test "$(docker exec ptouch-ci sh -c 'ls /tmp/labels | wc -l')" = "2"
 
+          echo "--- a batch prints every label in one run ---"
+          # The container runs the default PT-P710BT, which has no half cutter and
+          # so cannot chain: the labels must still all come out, one file each.
+          curl -fsS -X POST http://127.0.0.1:8080/print \
+            -H 'Content-Type: application/json' \
+            -d '{"labels":["Winter Gear",{"text":"Camping","copies":2}]}' | tee /tmp/batch.json
+          grep -q '"copies": *3' /tmp/batch.json
+          grep -q 'Winter Gear' /tmp/batch.json
+          test "$(docker exec ptouch-ci sh -c 'ls /tmp/labels | wc -l')" = "5"
+
           echo "--- preview is a PNG of the right height ---"
           # Height is the printer's print-pin count for the tape and is
           # font-independent. Width is not -- it depends on which font resolved

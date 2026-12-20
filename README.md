@@ -28,8 +28,8 @@ Brother driver, no print queue.
 - Sizes the type automatically to fill the tape — one line prints tall, three lines
   print small, the way the handheld units behave.
 - Renders a **preview** so you can look at a label before spending tape.
-- Prints *n* separate labels, half cut where the printer supports it, so they stay
-  on one strip and peel off individually.
+- Prints a **batch of different labels in one run**, cut apart, without the ~24mm tape
+  offcut that every separate job otherwise costs. See [Batches](#batches).
 - Precuts the dead tape between the print head and the cutter, so labels do not come
   out with a long blank leader.
 - Defaults to **Helsinki**, P-touch's own typeface, when P-touch Editor is installed;
@@ -59,6 +59,10 @@ other models have not been tested against.
 docker compose up -d
 curl -X POST localhost:8080/print -H 'Content-Type: application/json' \
      -d '{"text": "Garage", "copies": 2}'
+
+# ...or a whole run at once
+curl -X POST localhost:8080/print -H 'Content-Type: application/json' \
+     -d '{"labels": ["Winter Gear", "Camping", {"text": "Tools", "copies": 2}]}'
 ```
 
 With no printer attached, set `PTOUCH_BACKEND=dry` and every label is written to a PNG
@@ -69,23 +73,66 @@ cannot pass through USB at all.
 
 | Method | Path | Body / notes |
 | --- | --- | --- |
-| `POST` | `/print` | `{"text": "...", "copies": 1, "tape_mm": null, "align": "center"}` |
+| `POST` | `/print` | One label: `{"text": "...", "copies": 1, "tape_mm": null, "align": "center"}` |
+| | | A run: `{"labels": ["a", "b", {"text": "c", "copies": 2}]}` — see [Batches](#batches). |
 | `POST` | `/preview` | Same body. Returns `image/png`; prints nothing. |
 | `GET` | `/status` | Printer reachable, model, tape widths it accepts, and whether a job is in flight (`busy`). |
 | `GET` | `/healthz` | Liveness. |
 
-`text` may contain newlines for multi-line labels.
+`text` may contain newlines for multi-line labels. Give either `text` or `labels`, not
+both. Every label in a run shares the request's `tape_mm` and `align`.
+
+The response reports `tape_used_mm` and `tape_saved_mm` so the saving is visible.
+Both are estimates: they count the leaders a run avoids, and ignore the few millimetres
+of margin left at each boundary.
+
+```json
+{"copies": 3, "tape_mm": 12, "tape_used_mm": 163.6, "tape_saved_mm": 48.0,
+ "labels": [{"text": "Winter Gear", "copies": 1, "size_mm": [40.6, 9.9]}, ...]}
+```
+
+A single label keeps the response it has always had — `width_px`, `size_mm`, `text` —
+so existing callers do not need changing.
+
+## Batches
+
+Sending labels one at a time is expensive in tape, and not because of the printing. The
+full cutter sits about **24mm downstream of the print head**, and the printer cannot
+print on tape that has already gone past the head. So every separate job begins by
+feeding that stretch through and cutting it off as a scrap (or, with `PTOUCH_PRECUT=0`,
+leaving it attached as a blank nose on the label). Ten labels, ten jobs, ten offcuts:
+roughly **24cm of tape in the bin** before a single character is printed.
+
+A run sent as one request avoids that. Every label but the last goes to the printer
+with *print, do not feed*, so the tape never travels back to the cutter mid-run, and
+each boundary carries the **half cut** bit. Only the last label feeds out and
+full-cuts.
+
+Measured on a PT-P750W with 12mm TZe tape: the labels came apart as separate pieces,
+and the blank between them was small — the 2mm margin at each label's end, not a
+leader. That is the saving. Exactly how a given model treats the boundary (scored and
+peelable, or cut right through) is firmware's business; what the run avoids either way
+is the 24mm of dead tape per label.
+
+On a printer with no half cutter (the PT-P710BT) the trick is not available: a chained
+run there would be one long strip with no way to separate it, so those models fall back
+to a feed-and-cut per label and pay the offcut each time. `tape_saved_mm` reports `0`
+and the labels are still correct.
+
+A run is capped at `PTOUCH_MAX_LABELS` (50) labels, copies included. Everything is
+rendered before any tape moves, so a label that cannot be built — too many lines for the
+tape, a missing font — fails the request without wasting a millimetre.
 
 ## MCP
 
-Streamable HTTP at **`/mcp`**, three tools: `print_label`, `preview_label`,
-`printer_status`.
+Streamable HTTP at **`/mcp`**, four tools: `print_label`, `print_labels` (a run, as
+above), `preview_label` and `printer_status`.
 
 ```bash
 claude mcp add --transport http ptouch http://your-server:8080/mcp
 ```
 
-The tool schemas total **under 200 tokens**. That matters more than it looks: an MCP
+The tool schemas total **under 400 tokens**. That matters more than it looks: an MCP
 client resends every tool's schema on every request, so a chatty server is a per-message
 tax. Wired into a voice assistant, this will not be the expensive part.
 
@@ -139,7 +186,8 @@ All via environment; see [`.env.example`](.env.example).
 `/status` never competes with a print for the printer's single session: while a job
 is running it answers `busy: true` immediately rather than timing out and claiming
 the printer is unreachable. Poll it as often as you like.
-| `PTOUCH_MAX_COPIES` | `20` | Ceiling on a single request. |
+| `PTOUCH_MAX_COPIES` | `20` | Ceiling on the copies of any one label. |
+| `PTOUCH_MAX_LABELS` | `50` | Ceiling on the labels in one run, copies included. |
 | `PTOUCH_MAX_TEXT` | `200` | Ceiling on label text length. |
 | `PTOUCH_PORT` | `8080` | Listen port. |
 

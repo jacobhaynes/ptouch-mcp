@@ -8,16 +8,17 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
+from typing import Annotated
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
 from mcp.server.mcpserver import MCPServer, Image as MCPImage
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from .config import Config
 from .labels import LabelError
-from .printer import PrinterError, make_backend
+from .printer import LabelJob, PrinterError, make_backend
 
 log = logging.getLogger(__name__)
 
@@ -25,30 +26,75 @@ cfg = Config.from_env()
 backend = make_backend(cfg)
 
 
-class LabelRequest(BaseModel):
+class LabelItem(BaseModel):
     text: str = Field(min_length=1)
+    copies: int = 1
+
+
+class LabelRequest(BaseModel):
+    """One label, or a batch of them.
+
+    `text` is the original single-label form and still works. `labels` prints a
+    run: a list of strings, or of {text, copies} objects when some of them need
+    more than one. Exactly one of the two.
+    """
+
+    # Optional, but still non-empty when given: an empty string was a 422 before
+    # batches existed and stays one.
+    text: Annotated[str, Field(min_length=1)] | None = None
+    labels: Annotated[
+        list[Annotated[str, Field(min_length=1)] | LabelItem], Field(min_length=1)
+    ] | None = None
     copies: int = 1
     tape_mm: float | None = None
     align: str = "center"
 
+    @model_validator(mode="after")
+    def _one_or_the_other(self) -> "LabelRequest":
+        if (self.text is None) == (self.labels is None):
+            raise ValueError('give either "text" or "labels"')
+        return self
 
-def _validate(text: str, copies: int) -> None:
-    if len(text) > cfg.max_text:
-        raise LabelError(f"text must be {cfg.max_text} characters or fewer")
-    if copies < 1:
-        raise LabelError("copies must be at least 1")
-    if copies > cfg.max_copies:
-        raise LabelError(f"copies must be {cfg.max_copies} or fewer (asked for {copies})")
+    def jobs(self) -> list[LabelJob]:
+        if self.labels is None:
+            return [LabelJob(self.text or "", self.copies)]
+        return [
+            LabelJob(item, 1) if isinstance(item, str) else LabelJob(item.text, item.copies)
+            for item in self.labels
+        ]
 
 
-def do_print(text: str, copies: int = 1, tape_mm: float | None = None, align: str = "center") -> dict:
-    _validate(text, copies)
-    result = backend.print(text, copies=copies, tape_mm=tape_mm, align=align)
-    return {**result.as_dict(), "text": text}
+def _validate(jobs: list[LabelJob]) -> None:
+    if not jobs:
+        raise LabelError("no labels given")
+    for job in jobs:
+        if len(job.text) > cfg.max_text:
+            raise LabelError(f"text must be {cfg.max_text} characters or fewer")
+        if job.copies < 1:
+            raise LabelError("copies must be at least 1")
+        if job.copies > cfg.max_copies:
+            raise LabelError(
+                f"copies must be {cfg.max_copies} or fewer (asked for {job.copies})"
+            )
+    total = sum(job.copies for job in jobs)
+    if total > cfg.max_labels:
+        raise LabelError(
+            f"a run is at most {cfg.max_labels} labels (asked for {total}). "
+            "Split it across requests."
+        )
+
+
+def do_print(jobs: list[LabelJob], tape_mm: float | None = None, align: str = "center") -> dict:
+    _validate(jobs)
+    result = backend.print(jobs, tape_mm=tape_mm, align=align)
+    out = result.as_dict()
+    if len(jobs) == 1:
+        out["text"] = jobs[0].text
+    return out
 
 
 def do_render(text: str, tape_mm: float | None = None, align: str = "center"):
-    _validate(text, 1)
+    _validate([LabelJob(text, 1)])
     built = backend.build(text, tape_mm, align)
     w, h = built.size_mm
     meta = {
@@ -76,7 +122,17 @@ mcp = MCPServer("ptouch", version="0.1.0")
 def print_label(text: str, copies: int = 1, tape_mm: float | None = None) -> dict:
     """Print a label on the Brother P-touch. Newlines make multiple lines."""
     try:
-        return do_print(text, copies=copies, tape_mm=tape_mm)
+        return do_print([LabelJob(text, copies)], tape_mm=tape_mm)
+    except (LabelError, PrinterError) as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool()
+def print_labels(texts: list[str], tape_mm: float | None = None) -> dict:
+    """Print several labels as one run; use for more than one. Wastes one tape
+    offcut rather than one each. Repeat a string for copies."""
+    try:
+        return do_print([LabelJob(t, 1) for t in texts], tape_mm=tape_mm)
     except (LabelError, PrinterError) as exc:
         return {"error": str(exc)}
 
@@ -135,7 +191,7 @@ def status() -> dict:
 @app.post("/print")
 def print_endpoint(req: LabelRequest) -> dict:
     try:
-        return do_print(req.text, copies=req.copies, tape_mm=req.tape_mm, align=req.align)
+        return do_print(req.jobs(), tape_mm=req.tape_mm, align=req.align)
     except LabelError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except PrinterError as exc:
@@ -146,7 +202,7 @@ def print_endpoint(req: LabelRequest) -> dict:
 def preview_endpoint(req: LabelRequest) -> Response:
     """PNG of the label. Metadata rides along in X-Label-* headers."""
     try:
-        png, meta = do_render(req.text, tape_mm=req.tape_mm, align=req.align)
+        png, meta = do_render(req.jobs()[0].text, tape_mm=req.tape_mm, align=req.align)
     except LabelError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return Response(

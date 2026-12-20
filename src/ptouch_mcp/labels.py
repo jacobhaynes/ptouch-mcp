@@ -8,7 +8,7 @@ font, pick a tape, hand back something printable (and previewable).
 from __future__ import annotations
 
 import io
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -133,6 +133,16 @@ class BuiltLabel:
             self.image.width * 25.4 / (self.dpi * self.x_scale),
             self.image.height * 25.4 / self.dpi,
         )
+
+    def again(self) -> "BuiltLabel":
+        """A second label over the same rendered image.
+
+        Printing the same `Label` object twice happens to work today -- `prepare`
+        is a no-op for a plain Label and `print` reads the image without touching
+        it -- but the library is free to change that, and a copy costs only the
+        wrapper. The pixels are shared, so a batch of twenty copies renders once.
+        """
+        return replace(self, label=Label(self.image, self.tape_cls))
 
     def png(self) -> bytes:
         """Preview as the printer will render it, thresholded rather than greyscale.

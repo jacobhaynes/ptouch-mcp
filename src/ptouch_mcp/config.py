@@ -41,6 +41,10 @@ class Config:
     font: str = ""
     dry_run_dir: str = "/tmp/ptouch-mcp"
     max_copies: int = 20
+    # Labels in one run, copies included. A chained run holds every page open on
+    # the printer until the last one, so this is also a bound on how long a single
+    # request can hold the connection.
+    max_labels: int = 50
     max_text: int = 200
     allowed_hosts: str = "*"
     listen_host: str = "0.0.0.0"
@@ -72,6 +76,7 @@ class Config:
             font=os.environ.get("PTOUCH_FONT", cls.font),
             dry_run_dir=os.environ.get("PTOUCH_DRY_RUN_DIR", cls.dry_run_dir),
             max_copies=_num("PTOUCH_MAX_COPIES", cls.max_copies, int),
+            max_labels=_num("PTOUCH_MAX_LABELS", cls.max_labels, int),
             max_text=_num("PTOUCH_MAX_TEXT", cls.max_text, int),
             # Blank means "unset", not "allow nothing" -- an empty allowlist
             # would re-enable rebinding protection and 421 every MCP request.

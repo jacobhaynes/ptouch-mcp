@@ -27,7 +27,7 @@ from ptouch import (
 )
 
 from .config import Config
-from .labels import BuiltLabel, build, resolve_model, supported_tape_mm
+from .labels import BuiltLabel, LabelError, build, resolve_model, supported_tape_mm
 
 log = logging.getLogger(__name__)
 
@@ -87,21 +87,75 @@ class Status:
         }
 
 
+# Tape between the print head and the full cutter. The printer cannot print on
+# it, so every *separate* job starts by feeding it through and cutting it off as
+# a scrap -- which is the whole reason to batch a run rather than send it label by
+# label. Nominal for the 128-pin models; the library quotes the same figure.
+LEADER_MM = 24.0
+
+
+@dataclass(frozen=True)
+class LabelJob:
+    """One entry in a batch: what it says, and how many of it to print."""
+
+    text: str
+    copies: int = 1
+
+
 @dataclass
 class PrintResult:
-    copies: int
+    jobs: list[LabelJob]
     tape_mm: float
-    width_px: int
-    size_mm: tuple[float, float]
+    builts: list[BuiltLabel] = field(default_factory=list)
     files: list[str] = field(default_factory=list)
+    # Leader lengths wasted: one for the whole run when it chains, one per label
+    # when it cannot. See Backend.leaders.
+    leaders: int = 0
+    margin_mm: float = 0.0
+
+    @property
+    def copies(self) -> int:
+        """Physical labels produced, counting every copy."""
+        return sum(job.copies for job in self.jobs)
+
+    @property
+    def printed_mm(self) -> float:
+        """Tape the labels themselves take, their fed margins included."""
+        return sum(
+            (b.size_mm[0] + 2 * self.margin_mm) * job.copies
+            for job, b in zip(self.jobs, self.builts)
+        )
+
+    @property
+    def tape_used_mm(self) -> float:
+        return self.printed_mm + self.leaders * LEADER_MM
 
     def as_dict(self) -> dict:
-        out = {
+        labels = [
+            {
+                "text": job.text,
+                "copies": job.copies,
+                "size_mm": [round(b.size_mm[0], 1), round(b.size_mm[1], 1)],
+            }
+            for job, b in zip(self.jobs, self.builts)
+        ]
+        out: dict = {
             "copies": self.copies,
             "tape_mm": self.tape_mm,
-            "width_px": self.width_px,
-            "size_mm": [round(self.size_mm[0], 1), round(self.size_mm[1], 1)],
+            "tape_used_mm": round(self.tape_used_mm, 1),
+            # What the same labels would have cost one job at a time: every one of
+            # them paying its own leader scrap instead of the batch paying one.
+            "tape_saved_mm": round(
+                max(0.0, (self.copies - self.leaders) * LEADER_MM), 1
+            ),
         }
+        if len(labels) == 1:
+            # Fields the single-label API has always returned. Home Assistant and
+            # the README read these, so a batch is additive rather than a rename.
+            out["width_px"] = self.builts[0].label.image.width
+            out["size_mm"] = labels[0]["size_mm"]
+        else:
+            out["labels"] = labels
         if self.files:
             out["files"] = self.files
         return out
@@ -145,26 +199,70 @@ class Backend:
             x_scale=self.x_scale,
         )
 
+    @property
+    def chains(self) -> bool:
+        """Whether a run of labels can be printed as one continuous strip.
+
+        Chaining is what makes a batch cheap: the tape never backs out to the
+        cutter between labels, so the run pays one leader scrap instead of one per
+        label. The boundaries are marked by half cuts, which happen at the print
+        head -- so a printer without a half cutter cannot do it. On those, asking
+        for it anyway would hand back one long strip with every label on it and no
+        way to separate them, so they print label by label instead and pay the
+        leader each time.
+        """
+        return self.half_cut
+
+    def leaders(self, pages: int) -> int:
+        """Leader lengths a run of `pages` labels wastes: one per cut-to-cut run.
+
+        Whether `precut` is on only decides where that tape goes -- ejected as a
+        scrap before the first label, or left attached as a blank nose on it. It
+        is the same 24mm either way, so it is counted the same way.
+        """
+        return 1 if self.chains else pages
+
     def status(self) -> Status:  # pragma: no cover - overridden
         raise NotImplementedError
 
-    def emit(self, built: BuiltLabel, copies: int, another) -> list[str]:  # pragma: no cover
-        """Send `copies` of `built`. `another()` builds a further identical label."""
+    def emit(self, pages: list[BuiltLabel]) -> tuple[list[str], int]:  # pragma: no cover
+        """Print `pages` in order. Returns any files written and leaders spent."""
         raise NotImplementedError
 
-    def print(self, text: str, copies: int, tape_mm: float | None, align: str) -> PrintResult:
-        built = self.build(text, tape_mm, align)
-        files = self.emit(built, copies, lambda: self.build(text, tape_mm, align))
+    def print(
+        self,
+        jobs: list[LabelJob],
+        tape_mm: float | None = None,
+        align: str = "center",
+    ) -> PrintResult:
+        """Print a batch: each job's text, repeated for its copies, in order.
+
+        Everything is rendered before any tape moves, so a label that cannot be
+        built -- too many lines for the tape, a font that is missing -- fails the
+        whole request instead of stopping the printer halfway through a run.
+        """
+        if not jobs:
+            raise LabelError("nothing to print")
+        builts = [self.build(job.text, tape_mm, align) for job in jobs]
+
+        # One page per physical label, sharing each job's rendered pixels.
+        pages: list[BuiltLabel] = []
+        for job, built in zip(jobs, builts):
+            pages.append(built)
+            pages.extend(built.again() for _ in range(job.copies - 1))
+
+        files, leaders = self.emit(pages)
         log.info(
-            "printed %d copy/copies of %r on %smm tape via %s",
-            copies, text, built.tape_mm, self.transport,
+            "printed %d label(s) across %d job(s) on %smm tape via %s",
+            len(pages), len(jobs), builts[0].tape_mm, self.transport,
         )
         return PrintResult(
-            copies=copies,
-            tape_mm=built.tape_mm,
-            width_px=built.label.image.width,
-            size_mm=built.size_mm,
+            jobs=jobs,
+            tape_mm=builts[0].tape_mm,
+            builts=builts,
             files=files,
+            leaders=leaders,
+            margin_mm=self.cfg.margin_mm,
         )
 
 
@@ -189,19 +287,18 @@ class DryBackend(Backend):
             detail=f"dry run; nothing is printed. PNGs are written to {self.out_dir}",
         )
 
-    def emit(self, built: BuiltLabel, copies: int, another) -> list[str]:
+    def emit(self, pages: list[BuiltLabel]) -> tuple[list[str], int]:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         # A second-resolution stamp alone collides: two callers in the same second
         # overwrite each other, and the first response then names a file holding
         # someone else's label.
         stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{next(_DRY_RUN_SEQ):04d}"
-        png = built.png()
         files = []
-        for n in range(1, copies + 1):
+        for n, page in enumerate(pages, start=1):
             path = self.out_dir / f"label-{stamp}-{n:02d}.png"
-            path.write_bytes(png)
+            path.write_bytes(page.png())
             files.append(str(path))
-        return files
+        return files, self.leaders(len(pages))
 
 
 class HardwareBackend(Backend):
@@ -310,41 +407,55 @@ class HardwareBackend(Backend):
         finally:
             conn.close()
 
-    def emit(self, built: BuiltLabel, copies: int, another) -> list[str]:
+    def emit(self, pages: list[BuiltLabel]) -> tuple[list[str], int]:
         with self._lock:
-            return self._emit_locked(built, copies, another)
+            return self._emit_locked(pages)
 
-    def _emit_locked(self, built: BuiltLabel, copies: int, another) -> list[str]:
+    def _emit_locked(self, pages: list[BuiltLabel]) -> tuple[list[str], int]:
+        """Send a run of labels over one connection.
+
+        Chained (the printer has a half cutter): the whole run is one continuous
+        print. Every label but the last goes out with 0x0C -- print, do not feed --
+        so the tape never travels back to the full cutter and no leader has to be
+        made good afterwards. Each boundary carries the half-cut bit; the last label
+        alone feeds and full-cuts. One leader for the run, however long it is.
+
+        On a PT-P750W the labels came apart as separate pieces with only their 2mm
+        margins between them, rather than as a strip to peel. Whether a boundary is
+        scored or severed is the firmware's call and differs by model; either way
+        the run has skipped the 24mm of dead tape per label, which is the point.
+
+        Unchained: each label is its own feed-and-cut, exactly as a single label
+        has always been printed. Separate labels, but only the first starts at a
+        clean edge -- the rest carry the blank leader the cut left behind.
+
+        Not `print_multi`: it leaves auto-cut off on the final page, which scores
+        the last boundary but never frees the strip from the cassette.
+        """
         printer, conn = self._connect()
+        chained = self.chains and len(pages) > 1
         try:
             if self.cfg.precut:
                 # Eject the ~24mm of tape sitting between the print head and the
                 # cutter, so the label starts at a clean edge instead of carrying a
                 # long blank leader. This is what Brother's own driver does; the
-                # cost is one small scrap per job.
-                printer.precut(built.tape_cls())
-            if copies == 1:
+                # cost is one small scrap.
+                printer.precut(pages[0].tape_cls())
+            last = len(pages) - 1
+            for i, page in enumerate(pages):
+                end = not chained or i == last
                 printer.print(
-                    built.label,
+                    page.label,
                     margin_mm=self.cfg.margin_mm * self.x_scale,
                     half_cut=self.half_cut,
-                )
-            else:
-                # A fresh label object per copy -- print_multi prepares each one.
-                # Half cut leaves the backing paper continuous, so the labels stay
-                # on one strip and peel off individually. The PT-P710BT ignores the
-                # command and needs full cuts to separate them at all.
-                labels = [built.label] + [another().label for _ in range(copies - 1)]
-                printer.print_multi(
-                    labels,
-                    margin_mm=self.cfg.margin_mm * self.x_scale,
-                    half_cut=self.half_cut,
+                    feed=end,
+                    auto_cut=end,
                 )
         except PTOUCH_ERRORS as exc:
             raise PrinterError(f"printing failed: {exc}") from exc
         finally:
             conn.close()
-        return []
+        return [], self.leaders(len(pages))
 
 
 def make_backend(cfg: Config) -> Backend:
