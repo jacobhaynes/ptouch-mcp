@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import FastAPI, HTTPException
@@ -133,6 +134,7 @@ def do_render(
         # into the same millimetre, so the pixel and mm figures only agree once
         # the resolution of each axis is known.
         "dpi": [built.dpi * built.x_scale, built.dpi],
+        "font": Path(built.font_file).name if built.font_file else "",
     }
     return built.png(), meta
 
@@ -205,7 +207,7 @@ def preview_label(
 class FontAliasRequest(BaseModel):
     alias: str = Field(min_length=1, max_length=48)
     font: str = Field(min_length=1, max_length=80)
-    weight: int = Field(default=500, ge=100, le=900)
+    weight: int | None = Field(default=None, ge=100, le=900)
 
 
 @mcp.tool()
@@ -218,7 +220,7 @@ def list_fonts() -> dict:
 
 
 @mcp.tool()
-def set_font_alias(alias: str, font: str, weight: int = 500) -> dict:
+def set_font_alias(alias: str, font: str, weight: int | None = None) -> dict:
     """Bind a friendly alias to a local font or Google Font (e.g. Lora, Montserrat)."""
     try:
         return backend.set_alias(alias, font, weight=weight)
@@ -298,15 +300,18 @@ def _preview_response(
         png, meta = do_render(text, tape_mm=tape_mm, align=align, font=font, qr=qr)
     except LabelError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    headers = {
+        "X-Label-Tape-Mm": str(meta["tape_mm"]),
+        "X-Label-Size-Px": f"{meta['width_px']}x{meta['height_px']}",
+        "X-Label-Dpi": f"{meta['dpi'][0]}x{meta['dpi'][1]}",
+        "X-Label-Size-Mm": f"{meta['size_mm'][0]}x{meta['size_mm'][1]}",
+    }
+    if meta["font"]:
+        headers["X-Label-Font"] = meta["font"]
     return Response(
         content=png,
         media_type="image/png",
-        headers={
-            "X-Label-Tape-Mm": str(meta["tape_mm"]),
-            "X-Label-Size-Px": f"{meta['width_px']}x{meta['height_px']}",
-            "X-Label-Dpi": f"{meta['dpi'][0]}x{meta['dpi'][1]}",
-            "X-Label-Size-Mm": f"{meta['size_mm'][0]}x{meta['size_mm'][1]}",
-        },
+        headers=headers,
     )
 
 
@@ -336,6 +341,15 @@ def fonts_endpoint() -> dict:
     """Available font aliases discovered from PTOUCH_FONT_DIR and built-in defaults."""
     try:
         return {"fonts": backend.available_fonts()}
+    except LabelError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/fonts/resolve")
+def resolve_font_endpoint(font: str) -> dict:
+    """Resolve and validate a font alias or Google Font name without printing."""
+    try:
+        return backend.resolve_font_info(font)
     except LabelError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

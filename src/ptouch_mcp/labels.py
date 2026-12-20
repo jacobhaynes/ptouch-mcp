@@ -130,6 +130,7 @@ class BuiltLabel:
     dpi: int
     image: Image.Image
     x_scale: int = 1
+    font_file: str | None = None
 
     @property
     def size_mm(self) -> tuple[float, float]:
@@ -167,7 +168,7 @@ _FONT_MAGICS = (b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf")
 
 
 def _normalize_alias(alias: str) -> str:
-    clean = alias.strip().lower().replace(" ", "-")
+    clean = alias.strip().lower().replace(" ", "_")
     if not _ALIAS_RE.match(clean):
         raise LabelError(
             f"invalid alias {alias!r}; use 1-48 letters, numbers, hyphens, or underscores"
@@ -175,6 +176,10 @@ def _normalize_alias(alias: str) -> str:
     if clean == "default":
         raise LabelError("cannot override the reserved 'default' alias")
     return clean
+
+
+def _canonical_alias_key(name: str) -> str:
+    return re.sub(r"[\s-]+", "_", name.strip().lower())
 
 
 def _safe_font_slug(family: str) -> str:
@@ -206,36 +211,107 @@ def _read_manifest_file(manifest: Path, root: Path) -> dict[str, str]:
         raise LabelError(f"font manifest {manifest} must be a JSON object")
     out: dict[str, str] = {}
     for alias, target in raw.items():
-        if not isinstance(alias, str) or not isinstance(target, str):
+        if not isinstance(alias, str):
             continue
-        p = Path(target)
+        if isinstance(target, dict):
+            file_ref = target.get("file")
+        elif isinstance(target, str):
+            file_ref = target
+        else:
+            continue
+        if not isinstance(file_ref, str) or not file_ref.strip():
+            continue
+        p = Path(file_ref)
         out[alias.strip().lower()] = str(p if p.is_absolute() else root / p)
     return out
+
+
+def _read_aliases_raw(cache_dir: str | Path | None) -> dict[str, str | dict]:
+    if not cache_dir:
+        return {}
+    manifest = _aliases_path(cache_dir)
+    if not manifest.is_file():
+        return {}
+    try:
+        raw = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise LabelError(f"could not read font manifest {manifest}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise LabelError(f"font manifest {manifest} must be a JSON object")
+    out: dict[str, str | dict] = {}
+    for alias, entry in raw.items():
+        if not isinstance(alias, str):
+            continue
+        if isinstance(entry, str) and entry.strip():
+            out[alias.strip().lower()] = entry
+        elif isinstance(entry, dict) and isinstance(entry.get("file"), str) and entry["file"].strip():
+            out[alias.strip().lower()] = dict(entry)
+    return out
+
+
+def _read_aliases_meta(cache_dir: str | Path | None) -> dict[str, dict[str, str | int | None]]:
+    """Return resolved custom alias metadata for entries whose font file exists."""
+    if not cache_dir:
+        return {}
+    root = Path(cache_dir)
+    raw = _read_aliases_raw(root)
+    meta: dict[str, dict[str, str | int | None]] = {}
+    for alias, entry in raw.items():
+        if isinstance(entry, dict):
+            file_ref = str(entry["file"])
+            font_name = entry.get("font") if isinstance(entry.get("font"), str) else None
+            raw_w = entry.get("weight")
+            weight = int(raw_w) if isinstance(raw_w, int) and not isinstance(raw_w, bool) else None
+        else:
+            file_ref = entry
+            font_name = None
+            weight = None
+        p = Path(file_ref)
+        full = p if p.is_absolute() else root / p
+        if not full.is_file():
+            continue
+        meta[alias] = {
+            "path": str(full),
+            "file": full.name,
+            "font": font_name,
+            "weight": weight,
+        }
+    return meta
 
 
 def _font_registry(
     font_dir: str | Path | None = None,
     cache_dir: str | Path | None = None,
+    include_cache_stems: bool = False,
 ) -> dict[str, str]:
-    """Merge built-in aliases, fonts.json entries, cached Google Fonts, and user aliases."""
+    """Merge built-in aliases, fonts.json entries, and user aliases.
+
+    Raw unaliased `.ttf` files in `cache_dir` are intentionally excluded unless
+    `include_cache_stems=True` so on-demand Google Fonts downloads don't pollute
+    listings or accidentally hijack explicit weight lookups.
+    """
     registry: dict[str, str] = {}
     for name, path in FONT_ALIASES.items():
         if Path(path).is_file():
             registry[name.lower()] = path
-    for root_raw, manifest_name in (
-        (font_dir, "fonts.json"),
-        (cache_dir, "aliases.json"),
-    ):
-        if not root_raw:
-            continue
-        root = Path(root_raw)
-        for name, path in _read_manifest_file(root / manifest_name, root).items():
+    if font_dir:
+        root = Path(font_dir)
+        for name, path in _read_manifest_file(root / "fonts.json", root).items():
             if Path(path).is_file():
                 registry[name] = path
         if root.is_dir():
             for entry in sorted(root.iterdir()):
                 if entry.is_file() and entry.suffix.lower() in {".ttf", ".otf"}:
                     registry.setdefault(entry.stem.lower(), str(entry))
+    if cache_dir:
+        for name, info in _read_aliases_meta(cache_dir).items():
+            registry[name] = str(info["path"])
+        if include_cache_stems:
+            root = Path(cache_dir)
+            if root.is_dir():
+                for entry in sorted(root.iterdir()):
+                    if entry.is_file() and entry.suffix.lower() in {".ttf", ".otf"}:
+                        registry.setdefault(entry.stem.lower(), str(entry))
     return registry
 
 
@@ -252,92 +328,130 @@ _WEIGHT_NAMES = {
     "black": 900,
 }
 
+_TWO_WORD_WEIGHTS = {
+    "extra light": 200,
+    "ultra light": 200,
+    "semi bold": 600,
+    "extra bold": 800,
+    "ultra bold": 800,
+}
+
 
 def _parse_font_spec(spec: str) -> tuple[str, int | None]:
-    """Split `'Cormorant Garamond:700'` or `'Montserrat Bold'` into (family, weight)."""
+    """Split `'Cormorant Garamond:700'`, `'Montserrat Bold'`, `'Lora Semi Bold'` into (family, weight)."""
     text = spec.strip()
     if ":" in text:
         fam, raw_w = text.rsplit(":", 1)
+        fam = fam.strip()
         raw_w = raw_w.strip().lower()
-        if raw_w.isdigit() and 100 <= int(raw_w) <= 900:
-            return fam.strip(), int(raw_w)
-        if raw_w in _WEIGHT_NAMES:
-            return fam.strip(), _WEIGHT_NAMES[raw_w]
+        if fam:
+            if raw_w.isdigit() and 100 <= int(raw_w) <= 900:
+                return fam, int(raw_w)
+            if raw_w in _WEIGHT_NAMES:
+                return fam, _WEIGHT_NAMES[raw_w]
+            if raw_w in _TWO_WORD_WEIGHTS:
+                return fam, _TWO_WORD_WEIGHTS[raw_w]
+            normalized_w = re.sub(r"[\s_-]+", " ", raw_w)
+            if normalized_w in _TWO_WORD_WEIGHTS:
+                return fam, _TWO_WORD_WEIGHTS[normalized_w]
+
+    # Split on spaces, hyphens, or underscores, keeping at least one token for family.
+    tokens = [t for t in re.split(r"[\s_-]+", text) if t]
+    if len(tokens) >= 3:
+        tail2 = f"{tokens[-2].lower()} {tokens[-1].lower()}"
+        if tail2 in _TWO_WORD_WEIGHTS:
+            return " ".join(tokens[:-2]), _TWO_WORD_WEIGHTS[tail2]
+    if len(tokens) >= 2:
+        tail = tokens[-1].lower()
+        if tail.isdigit() and 100 <= int(tail) <= 900:
+            return " ".join(tokens[:-1]), int(tail)
+        if tail in _WEIGHT_NAMES:
+            return " ".join(tokens[:-1]), _WEIGHT_NAMES[tail]
     return text, None
 
 
 def fetch_google_font(
     family: str,
     cache_dir: str | Path,
-    weight: int = 500,
+    weight: int | None = None,
 ) -> Path:
     """Fetch a static TTF from Google Fonts into `cache_dir` (cached on disk)."""
     raw_name = family.strip()
     if not raw_name or len(raw_name) > 80 or "/" in raw_name or "\\" in raw_name or ".." in raw_name:
         raise LabelError(f"invalid Google Font name {family!r}")
     name, parsed_weight = _parse_font_spec(raw_name)
-    if parsed_weight is not None:
-        weight = parsed_weight
+    explicit_weight = weight if weight is not None else parsed_weight
+    query_family = re.sub(r"[_-]+", " ", name).strip()
+    if not query_family:
+        raise LabelError(f"invalid Google Font name {family!r}")
+
     root = Path(cache_dir)
     try:
         root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise LabelError(f"font cache directory {root} is not writable: {exc}") from exc
-    slug = _safe_font_slug(name)
-    suffix = f"-{weight}" if weight != 500 else ""
-    dest = root / f"{slug}{suffix}.ttf"
-    if dest.is_file():
-        return dest
 
-    # Build candidate (family, weight) queries so "Montserrat Bold" works too.
-    candidates: list[tuple[str, int]] = [(name, weight)]
-    if weight != 400:
-        candidates.append((name, 400))
-    parts = name.split()
-    if parsed_weight is None and len(parts) >= 2 and parts[-1].lower() in _WEIGHT_NAMES:
-        candidates.append((" ".join(parts[:-1]), _WEIGHT_NAMES[parts[-1].lower()]))
+    slug = _safe_font_slug(query_family)
+
+    # Check disk cache before making any network call.
+    if explicit_weight is not None:
+        dest = root / f"{slug}-{explicit_weight}.ttf"
+        if dest.is_file():
+            return dest
+        candidates: list[int] = [explicit_weight]
+    else:
+        for candidate_name in (f"{slug}-500.ttf", f"{slug}-400.ttf", f"{slug}.ttf"):
+            cached = root / candidate_name
+            if cached.is_file():
+                return cached
+        candidates = [500, 400]
 
     css = ""
-    chosen_weight = weight
+    chosen_weight = candidates[0]
     last_err: Exception | None = None
-    for fam, w in candidates:
+    for w in candidates:
         url = (
             f"https://fonts.googleapis.com/css2?"
-            f"family={urllib.parse.quote_plus(fam)}:wght@{w}"
+            f"family={urllib.parse.quote_plus(query_family)}:wght@{w}"
         )
         req = urllib.request.Request(url, headers={"User-Agent": "Python-urllib/3.13"})
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
-                css = resp.read().decode("utf-8", errors="replace")
-            if "url(https://fonts.gstatic.com/" in css:
+                body = resp.read().decode("utf-8", errors="replace")
+            if "url(https://fonts.gstatic.com/" in body:
+                css = body
                 chosen_weight = w
-                slug = _safe_font_slug(fam)
-                dest = root / f"{slug}{f'-{chosen_weight}' if chosen_weight != 500 else ''}.ttf"
-                if dest.is_file():
-                    return dest
                 break
         except (urllib.error.URLError, TimeoutError) as exc:
             last_err = exc
     if not css:
-        raise LabelError(
-            f"could not fetch Google Font {name!r}: {last_err or 'not found'}"
-        )
+        if explicit_weight is not None:
+            detail = f": {last_err}" if last_err else ""
+            raise LabelError(
+                f"Google Font {query_family!r} weight {explicit_weight} not found{detail}"
+            )
+        detail = f": {last_err}" if last_err else ""
+        raise LabelError(f"Google Font {query_family!r} not found{detail}")
 
     matches = re.findall(r"url\((https://fonts\.gstatic\.com/[^)]+\.ttf)\)", css)
     if not matches:
-        raise LabelError(f"no downloadable TTF found on Google Fonts for {name!r}")
+        raise LabelError(f"no downloadable TTF found on Google Fonts for {query_family!r}")
+
+    dest = root / f"{slug}-{chosen_weight}.ttf"
+    if dest.is_file():
+        return dest
 
     ttf_req = urllib.request.Request(matches[0], headers={"User-Agent": "Python-urllib/3.13"})
     try:
         with urllib.request.urlopen(ttf_req, timeout=20) as resp:
             data = resp.read(_MAX_FONT_BYTES + 1)
     except (urllib.error.URLError, TimeoutError) as exc:
-        raise LabelError(f"failed downloading font file for {name!r}: {exc}") from exc
+        raise LabelError(f"failed downloading font file for {query_family!r}: {exc}") from exc
 
     if len(data) > _MAX_FONT_BYTES:
-        raise LabelError(f"font file for {name!r} exceeds size limit")
+        raise LabelError(f"font file for {query_family!r} exceeds size limit")
     if data[:4] not in _FONT_MAGICS:
-        raise LabelError(f"downloaded file for {name!r} is not a valid TTF/OTF font")
+        raise LabelError(f"downloaded file for {query_family!r} is not a valid TTF/OTF font")
 
     tmp = dest.with_suffix(".ttf.tmp")
     tmp.write_bytes(data)
@@ -350,8 +464,8 @@ def set_font_alias(
     font_name: str,
     font_dir: str | Path | None = None,
     cache_dir: str | Path | None = None,
-    weight: int = 500,
-) -> dict[str, str]:
+    weight: int | None = None,
+) -> dict[str, str | int | None]:
     """Bind a friendly alias to a local font or fetch it from Google Fonts."""
     if not cache_dir:
         raise LabelError("PTOUCH_FONT_CACHE_DIR is not configured")
@@ -360,43 +474,57 @@ def set_font_alias(
     if not wanted:
         raise LabelError("font name is empty")
 
+    parsed_family, parsed_weight = _parse_font_spec(wanted)
+    effective_weight = weight if weight is not None else parsed_weight
+
     root = Path(cache_dir)
     try:
         root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise LabelError(f"font cache directory {root} is not writable: {exc}") from exc
-    registry = _font_registry(font_dir=font_dir, cache_dir=root)
-    if wanted.lower() in registry:
-        target_path = Path(registry[wanted.lower()])
-        source = "local"
-    else:
-        target_path = fetch_google_font(wanted, root, weight=weight)
+
+    # Only match an existing local alias when no explicit weight was requested,
+    # so an alias like "cormorant" (weight 500) never hijacks a weight-700 request.
+    target_path: Path | None = None
+    source = "google-fonts"
+    if effective_weight is None:
+        registry = _font_registry(font_dir=font_dir, cache_dir=root)
+        canon = _canonical_alias_key(wanted)
+        matched = registry.get(wanted.lower())
+        if matched is None:
+            for k, v in registry.items():
+                if _canonical_alias_key(k) == canon:
+                    matched = v
+                    break
+        if matched is not None:
+            target_path = Path(matched)
+            source = "local"
+
+    if target_path is None:
+        target_path = fetch_google_font(parsed_family, root, weight=effective_weight)
         source = "google-fonts"
 
     manifest = _aliases_path(root)
-    existing = _read_manifest_file(manifest, root)
+    existing = _read_aliases_raw(root)
     # Store relative path when inside cache_dir so volumes stay portable.
     try:
         stored = target_path.resolve().relative_to(root.resolve()).as_posix()
     except ValueError:
         stored = str(target_path)
-    existing[clean_alias] = stored
 
-    # Keep stored values relative where possible when re-writing existing entries.
-    compact: dict[str, str] = {}
-    for k, v in existing.items():
-        p = Path(v)
-        try:
-            compact[k] = p.resolve().relative_to(root.resolve()).as_posix()
-        except ValueError:
-            compact[k] = v
+    existing[clean_alias] = {
+        "file": stored,
+        "font": parsed_family,
+        "weight": effective_weight,
+    }
 
     tmp = manifest.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(compact, indent=2) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
     tmp.replace(manifest)
     return {
         "alias": clean_alias,
-        "font": wanted,
+        "font": parsed_family,
+        "weight": effective_weight,
         "file": target_path.name,
         "source": source,
     }
@@ -411,10 +539,18 @@ def delete_font_alias(alias: str, cache_dir: str | Path | None = None) -> bool:
     manifest = _aliases_path(root)
     if not manifest.is_file():
         return False
-    raw = json.loads(manifest.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or clean_alias not in raw:
+    raw = _read_aliases_raw(root)
+    match_key: str | None = None
+    if clean_alias in raw:
+        match_key = clean_alias
+    else:
+        for k in raw:
+            if _canonical_alias_key(k) == clean_alias:
+                match_key = k
+                break
+    if match_key is None:
         return False
-    del raw[clean_alias]
+    del raw[match_key]
     tmp = manifest.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
     tmp.replace(manifest)
@@ -425,29 +561,77 @@ def list_fonts(
     font_dir: str | Path | None = None,
     default_font: str | None = None,
     cache_dir: str | Path | None = None,
-) -> list[dict[str, str | bool]]:
-    """Return available font aliases without leaking missing system entries."""
-    registry = _font_registry(font_dir, cache_dir=cache_dir)
+) -> list[dict[str, object]]:
+    """Return clean, deduplicated built-in fonts and user-defined custom aliases."""
     default_path = resolve_font(
         None, font_dir=font_dir, default_font=default_font, cache_dir=cache_dir
     )
     default_resolved = str(Path(default_path).resolve())
-    items: list[dict[str, str | bool]] = []
-    for name, path in registry.items():
-        resolved = str(Path(path).resolve())
-        items.append(
-            {
-                "name": name,
-                "file": Path(path).name,
+
+    builtin_by_path: dict[str, dict[str, object]] = {}
+
+    def _add_builtin(alias: str, path_str: str) -> None:
+        p = Path(path_str)
+        if not p.is_file():
+            return
+        resolved = str(p.resolve())
+        if resolved not in builtin_by_path:
+            builtin_by_path[resolved] = {
+                "name": alias,
+                "aliases": [],
+                "file": p.name,
                 "default": resolved == default_resolved,
+                "source": "builtin",
             }
-        )
+        else:
+            entry = builtin_by_path[resolved]
+            if alias != entry["name"]:
+                syns = entry["aliases"]
+                assert isinstance(syns, list)
+                if alias not in syns:
+                    syns.append(alias)
+
+    manifest_entries: dict[str, str] = {}
+    if font_dir:
+        root = Path(font_dir)
+        manifest_entries = _read_manifest_file(root / "fonts.json", root)
+        for alias, path_str in manifest_entries.items():
+            _add_builtin(alias, path_str)
+        if root.is_dir():
+            for entry in sorted(root.iterdir()):
+                if entry.is_file() and entry.suffix.lower() in {".ttf", ".otf"}:
+                    resolved = str(entry.resolve())
+                    if resolved not in builtin_by_path:
+                        _add_builtin(entry.stem.lower(), str(entry))
+
+    if not manifest_entries:
+        for alias, path_str in FONT_ALIASES.items():
+            _add_builtin(alias.lower(), path_str)
+
+    items: list[dict[str, object]] = list(builtin_by_path.values())
+
+    if cache_dir:
+        for alias, info in _read_aliases_meta(cache_dir).items():
+            custom_entry: dict[str, object] = {
+                "name": alias,
+                "file": info["file"],
+                "default": False,
+                "source": "custom",
+            }
+            if info["font"] is not None:
+                custom_entry["font"] = info["font"]
+            if info["weight"] is not None:
+                custom_entry["weight"] = info["weight"]
+            items.append(custom_entry)
+
     if not items:
         items.append(
             {
                 "name": "default",
+                "aliases": [],
                 "file": Path(default_path).name,
                 "default": True,
+                "source": "builtin",
             }
         )
     return items
@@ -470,9 +654,13 @@ def resolve_font(
 
     if wanted:
         key = wanted.lower()
+        canon = _canonical_alias_key(wanted)
         registry = _font_registry(font_dir, cache_dir=cache_dir)
         if key in registry:
             return registry[key]
+        for reg_key, reg_path in registry.items():
+            if _canonical_alias_key(reg_key) == canon:
+                return reg_path
         if allow_path:
             if key in FONT_ALIASES:
                 path = FONT_ALIASES[key]
@@ -488,8 +676,11 @@ def resolve_font(
             if "/" not in wanted and "\\" not in wanted and ".." not in wanted:
                 try:
                     return str(fetch_google_font(wanted, cache_dir))
-                except LabelError:
-                    pass
+                except LabelError as exc:
+                    if "not found" in str(exc).lower():
+                        raise
+                    known = ", ".join(sorted(registry or FONT_ALIASES))
+                    raise LabelError(f"font {wanted!r} not found ({exc}). Aliases: {known}") from exc
         known = ", ".join(sorted(registry or FONT_ALIASES))
         raise LabelError(f"font {wanted!r} not found. Aliases: {known}")
     for path in FONT_CANDIDATES:
@@ -756,6 +947,7 @@ def build(
         print_pins=config.print_pins,
         dpi=dpi,
         x_scale=x_scale,
+        font_file=font_path,
     )
 
 
@@ -772,19 +964,21 @@ def render_swatch(
     fonts = list_fonts(
         font_dir=font_dir, default_font=default_font, cache_dir=cache_dir
     )
-    # Deduplicate rows that point to the exact same font file while keeping the
-    # friendliest alias name first (prefer "default" or manifest aliases over stem).
-    seen_files: dict[str, dict[str, str | bool]] = {}
-    for entry in fonts:
-        fname = str(entry["file"])
-        if fname not in seen_files:
-            seen_files[fname] = entry
-        elif entry["default"] and not seen_files[fname]["default"]:
-            seen_files[fname] = entry
     rows: list[tuple[str, Image.Image]] = []
-    for entry in seen_files.values():
+    seen_resolved: set[str] = set()
+    for entry in fonts:
         name = str(entry["name"])
         try:
+            resolved = resolve_font(
+                name,
+                font_dir=font_dir,
+                default_font=default_font,
+                cache_dir=cache_dir,
+            )
+            resolved_key = str(Path(resolved).resolve())
+            if resolved_key in seen_resolved and entry.get("source") != "custom":
+                continue
+            seen_resolved.add(resolved_key)
             built = build(
                 text,
                 tape_mm,

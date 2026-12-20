@@ -97,6 +97,59 @@ def test_swatch_rejects_overlong_text(client):
     assert resp.status_code == 400
 
 
+def test_fonts_resolve_alias_crud_and_preview_header(client, tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    from ptouch_mcp import labels
+
+    base_font = labels.resolve_font(None)
+    font_dir = tmp_path / "fonts"
+    cache_dir = tmp_path / "cache"
+    font_dir.mkdir()
+    cache_dir.mkdir()
+    regular_ttf = font_dir / "Regular.ttf"
+    regular_ttf.write_bytes(Path(base_font).read_bytes())
+    (font_dir / "fonts.json").write_text(json.dumps({"regular": "Regular.ttf"}))
+
+    monkeypatch.setattr(service.backend, "cfg", service.Config(
+        backend="dry",
+        model="PT-P710BT",
+        font_dir=str(font_dir),
+        font_cache_dir=str(cache_dir),
+        font=str(regular_ttf),
+        dry_run_dir=str(tmp_path),
+    ))
+
+    # /fonts/resolve returns font filename on valid alias and 400 on bad / traversal.
+    ok = client.get("/fonts/resolve", params={"font": "regular"})
+    assert ok.status_code == 200
+    assert ok.json()["file"] == "Regular.ttf"
+    assert client.get("/fonts/resolve", params={"font": "/etc/hosts"}).status_code == 400
+    assert client.get("/fonts/resolve", params={"font": "no-such-font"}).status_code == 400
+
+    # /preview includes X-Label-Font header.
+    prev = client.get("/preview", params={"text": "Hi", "font": "regular", "tape_mm": 12})
+    assert prev.status_code == 200
+    assert prev.headers["X-Label-Font"] == "Regular.ttf"
+
+    # /print JSON includes resolved font filename.
+    printed = client.post("/print", json={"text": "Hi", "font": "regular"})
+    assert printed.status_code == 200
+    assert printed.json()["font"] == "Regular.ttf"
+
+    # CRUD for custom aliases.
+    created = client.post("/fonts/alias", json={"alias": "pantry", "font": "regular"})
+    assert created.status_code == 200
+    assert created.json()["alias"] == "pantry"
+
+    listed = client.get("/fonts").json()["fonts"]
+    assert any(f["name"] == "pantry" and f["source"] == "custom" for f in listed)
+
+    deleted = client.delete("/fonts/alias/pantry")
+    assert deleted.status_code == 200
+    assert deleted.json()["removed"] is True
+
+
 def _closed_port() -> int:
     """A port nothing is listening on, so connecting refuses immediately."""
     import socket

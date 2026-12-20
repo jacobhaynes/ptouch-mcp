@@ -34,6 +34,7 @@ from .labels import (
     delete_font_alias,
     list_fonts,
     render_swatch,
+    resolve_font,
     resolve_model,
     set_font_alias,
     supported_tape_mm,
@@ -169,6 +170,8 @@ class PrintResult:
             out["size_mm"] = labels[0]["size_mm"]
         else:
             out["labels"] = labels
+        if self.builts and self.builts[0].font_file:
+            out["font"] = Path(self.builts[0].font_file).name
         if self.files:
             out["files"] = self.files
         return out
@@ -223,14 +226,26 @@ class Backend:
             qr=qr,
         )
 
-    def available_fonts(self) -> list[dict[str, str | bool]]:
+    def available_fonts(self) -> list[dict[str, object]]:
         return list_fonts(
             font_dir=self.cfg.font_dir,
             default_font=self.cfg.font or None,
             cache_dir=self.cfg.font_cache_dir,
         )
 
-    def set_alias(self, alias: str, font_name: str, weight: int = 500) -> dict[str, str]:
+    def resolve_font_info(self, font: str) -> dict[str, str]:
+        resolved = resolve_font(
+            font,
+            font_dir=self.cfg.font_dir,
+            default_font=self.cfg.font or None,
+            cache_dir=self.cfg.font_cache_dir,
+            allow_path=False,
+        )
+        return {"font": font, "file": Path(resolved).name}
+
+    def set_alias(
+        self, alias: str, font_name: str, weight: int | None = None
+    ) -> dict[str, str | int | None]:
         return set_font_alias(
             alias,
             font_name,
@@ -310,9 +325,10 @@ class Backend:
             pages.extend(built.again() for _ in range(job.copies - 1))
 
         files, leaders = self.emit(pages)
+        font_name = Path(builts[0].font_file).name if builts[0].font_file else "none"
         log.info(
-            "printed %d label(s) across %d job(s) on %smm tape via %s",
-            len(pages), len(jobs), builts[0].tape_mm, self.transport,
+            "printed %d label(s) across %d job(s) on %smm tape (font=%s) via %s",
+            len(pages), len(jobs), builts[0].tape_mm, font_name, self.transport,
         )
         return PrintResult(
             jobs=jobs,

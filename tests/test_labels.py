@@ -98,11 +98,92 @@ def test_font_manifest_aliases_and_swatch(tmp_path):
 
     fonts = list_fonts(font_dir=tmp_path, default_font=str(font_file), cache_dir=cache_dir)
     assert any(f["name"] == "bold" and f["default"] is True for f in fonts)
+    assert sum(1 for f in fonts if f["default"]) == 1
 
     swatch_png = render_swatch(
         "Garage Bolts", 12, P710, font_dir=tmp_path, default_font=str(font_file), cache_dir=cache_dir
     )
     assert swatch_png[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_parse_font_spec_variants():
+    from ptouch_mcp.labels import _parse_font_spec
+
+    assert _parse_font_spec("Cormorant Garamond:700") == ("Cormorant Garamond", 700)
+    assert _parse_font_spec("Cormorant Garamond:bold") == ("Cormorant Garamond", 700)
+    assert _parse_font_spec("Montserrat Bold") == ("Montserrat", 700)
+    assert _parse_font_spec("Montserrat-Bold") == ("Montserrat", 700)
+    assert _parse_font_spec("Montserrat_Regular") == ("Montserrat", 400)
+    assert _parse_font_spec("Lora Semi Bold") == ("Lora", 600)
+    assert _parse_font_spec("Lora Extra Bold") == ("Lora", 800)
+    assert _parse_font_spec("Montserrat 700") == ("Montserrat", 700)
+    # Bare alias names must not be stripped as weights.
+    assert _parse_font_spec("bold") == ("bold", None)
+    assert _parse_font_spec("regular") == ("regular", None)
+
+
+def test_set_font_alias_explicit_weight_bypasses_existing_alias(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    from ptouch_mcp import labels
+
+    base_font = labels.resolve_font(None)
+    font_dir = tmp_path / "fonts"
+    cache_dir = tmp_path / "cache"
+    font_dir.mkdir()
+    cache_dir.mkdir()
+
+    default_ttf = font_dir / "Default.ttf"
+    default_ttf.write_bytes(Path(base_font).read_bytes())
+    (font_dir / "fonts.json").write_text(
+        json.dumps({"regular": "Default.ttf", "clean": "Default.ttf", "normal": "Default.ttf"})
+    )
+
+    cormorant_500 = cache_dir / "cormorant-garamond-500.ttf"
+    cormorant_500.write_bytes(Path(base_font).read_bytes())
+    (cache_dir / "aliases.json").write_text(
+        json.dumps({"cormorant": "cormorant-garamond-500.ttf"})
+    )
+
+    fetched: list[tuple[str, int | None]] = []
+
+    def fake_fetch(family, cdir, weight=None):
+        fetched.append((family, weight))
+        out = Path(cdir) / f"cormorant-garamond-{weight}.ttf"
+        out.write_bytes(Path(base_font).read_bytes())
+        return out
+
+    monkeypatch.setattr(labels, "fetch_google_font", fake_fetch)
+
+    res = labels.set_font_alias(
+        "Mountain Classic Bold",
+        "Cormorant Garamond",
+        font_dir=font_dir,
+        cache_dir=cache_dir,
+        weight=700,
+    )
+    assert fetched == [("Cormorant Garamond", 700)]
+    assert res["alias"] == "mountain_classic_bold"
+    assert res["file"] == "cormorant-garamond-700.ttf"
+    assert res["weight"] == 700
+    assert res["source"] == "google-fonts"
+
+    # Canonical matching works across spaces, hyphens, and underscores.
+    assert labels.resolve_font("Mountain Classic Bold", font_dir=font_dir, cache_dir=cache_dir).endswith("cormorant-garamond-700.ttf")
+    assert labels.resolve_font("mountain-classic-bold", font_dir=font_dir, cache_dir=cache_dir).endswith("cormorant-garamond-700.ttf")
+
+    # Unaliased cached files must not pollute list_fonts().
+    (cache_dir / "unaliased-font-700.ttf").write_bytes(Path(base_font).read_bytes())
+    listed = labels.list_fonts(font_dir=font_dir, default_font=str(default_ttf), cache_dir=cache_dir)
+    names = [f["name"] for f in listed]
+    assert "unaliased-font-700" not in names
+    assert sum(1 for f in listed if f["default"]) == 1
+    reg = next(f for f in listed if f["name"] == "regular")
+    assert set(reg["aliases"]) == {"clean", "normal"}
+    mc = next(f for f in listed if f["name"] == "mountain_classic_bold")
+    assert mc["source"] == "custom"
+    assert mc["font"] == "Cormorant Garamond"
+    assert mc["weight"] == 700
 
 
 def test_qr_only_and_text_with_qr():
