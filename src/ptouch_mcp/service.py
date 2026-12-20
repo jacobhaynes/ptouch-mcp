@@ -177,7 +177,8 @@ def print_labels(
                 try:
                     item = LabelItem.model_validate(raw)
                 except ValidationError as exc:
-                    raise LabelError(str(exc)) from exc
+                    msg = exc.errors()[0]["msg"] if exc.errors() else str(exc)
+                    raise LabelError(msg) from exc
                 jobs.append(LabelJob(item.text or "", item.copies, qr=item.qr))
         else:
             jobs = [LabelJob(t, 1) for t in (texts or [])]

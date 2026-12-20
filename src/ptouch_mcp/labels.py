@@ -595,35 +595,39 @@ def render_text(
     return img
 
 
+# Minimum QR module height in printer dots (at 180 dpi, 2 dots = 0.282 mm — the
+# practical floor for phone cameras and thermal dot bleed).
+MIN_QR_MODULE_PX = 2
+
+
 def render_qr(data: str, height_px: int, x_scale: int = 1) -> Image.Image:
     """Render a QR code fitted to `height_px` without antialiasing.
 
     Encodes at error correction M, falling back to L if the payload would be too
-    dense for at least one dot per module on the available tape height. Module
-    width scales by `x_scale` so high-resolution feeds print a geometric square.
+    dense for at least `MIN_QR_MODULE_PX` dots per module on the available tape
+    height. Module width scales by `x_scale` so high-resolution feeds print a
+    geometric square.
     """
     if not data:
         raise LabelError("qr data is empty")
     usable_h = height_px - 2 * EDGE_GUARD_PX
     rows: list[list[int]] | None = None
     mod_h = 0
-    last_err: Exception | None = None
     for level in ("m", "l"):
         try:
             code = segno.make(data, error=level, micro=False)
-        except ValueError as exc:
-            last_err = exc
+        except ValueError:
             continue
         candidate_rows = [list(r) for r in code.matrix_iter(scale=1, border=1)]
         candidate_mod_h = usable_h // len(candidate_rows)
-        if candidate_mod_h >= 1:
+        if candidate_mod_h >= MIN_QR_MODULE_PX:
             rows = candidate_rows
             mod_h = candidate_mod_h
             break
-    if rows is None or mod_h < 1:
-        detail = f": {last_err}" if last_err else ""
+    if rows is None or mod_h < MIN_QR_MODULE_PX:
         raise LabelError(
-            f"QR payload is too dense to fit in {height_px} printable dots{detail}"
+            f"QR payload is too dense to scan reliably in {height_px} printable dots "
+            f"(needs at least {MIN_QR_MODULE_PX} dots/module). Use a shorter payload or wider tape."
         )
 
     n_rows = len(rows)
@@ -699,25 +703,30 @@ def build(
         )
 
     dpi = model.RESOLUTION_DPI
+    font_path = (
+        resolve_font(
+            font,
+            font_dir=font_dir,
+            default_font=default_font,
+            cache_dir=cache_dir,
+            allow_path=bool(font and default_font and font == default_font),
+        )
+        if lines
+        else None
+    )
     if qr_data:
         qr_img = render_qr(qr_data, config.print_pins, x_scale=x_scale)
         pad = LEAD_IN_PX * x_scale
-        if lines:
+        if lines and font_path is not None:
             text_img = render_text(
                 lines,
                 config.print_pins,
-                resolve_font(
-                    font,
-                    font_dir=font_dir,
-                    default_font=default_font,
-                    cache_dir=cache_dir,
-                    allow_path=bool(font and default_font and font == default_font),
-                ),
+                font_path,
                 align=align,
                 pad_px=0,
                 x_scale=x_scale,
             )
-            gap = max(8, LEAD_IN_PX) * x_scale
+            gap = LEAD_IN_PX * x_scale
             image = Image.new(
                 "L",
                 (pad + qr_img.width + gap + text_img.width + pad, config.print_pins),
@@ -729,16 +738,11 @@ def build(
             image = Image.new("L", (pad + qr_img.width + pad, config.print_pins), 255)
             image.paste(qr_img, (pad, 0))
     else:
+        assert font_path is not None
         image = render_text(
             lines,
             config.print_pins,
-            resolve_font(
-                font,
-                font_dir=font_dir,
-                default_font=default_font,
-                cache_dir=cache_dir,
-                allow_path=bool(font and default_font and font == default_font),
-            ),
+            font_path,
             align=align,
             pad_px=LEAD_IN_PX,
             x_scale=x_scale,

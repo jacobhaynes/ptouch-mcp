@@ -148,16 +148,21 @@ def test_qr_too_dense_raises_label_error():
 
 def test_qr_falls_back_to_error_level_l_on_narrow_tape():
     import segno
-    from ptouch_mcp.labels import EDGE_GUARD_PX, render_qr
+    from ptouch_mcp.labels import EDGE_GUARD_PX, MIN_QR_MODULE_PX, render_qr
 
     payload = "https://example.com/" + "aB" * 80
     m_rows = len(list(segno.make(payload, error="m", micro=False).matrix_iter(scale=1, border=1)))
     l_rows = len(list(segno.make(payload, error="l", micro=False).matrix_iter(scale=1, border=1)))
     assert m_rows > l_rows
-    height = l_rows + 2 * EDGE_GUARD_PX
+    height = l_rows * MIN_QR_MODULE_PX + 2 * EDGE_GUARD_PX
     img = render_qr(payload, height, x_scale=1)
-    assert img.width == l_rows
+    assert img.width == l_rows * MIN_QR_MODULE_PX
     assert set(img.get_flattened_data()) == {0, 255}
+
+
+def test_qr_refuses_single_dot_modules_on_narrow_tape():
+    with pytest.raises(LabelError, match="too dense"):
+        build("", 6, P710, qr="https://example.com/item/12345")
 
 
 def test_rejects_empty_qr_string():
