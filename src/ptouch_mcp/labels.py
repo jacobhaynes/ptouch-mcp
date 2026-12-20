@@ -278,7 +278,10 @@ def fetch_google_font(
     if parsed_weight is not None:
         weight = parsed_weight
     root = Path(cache_dir)
-    root.mkdir(parents=True, exist_ok=True)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise LabelError(f"font cache directory {root} is not writable: {exc}") from exc
     slug = _safe_font_slug(name)
     suffix = f"-{weight}" if weight != 500 else ""
     dest = root / f"{slug}{suffix}.ttf"
@@ -357,7 +360,10 @@ def set_font_alias(
         raise LabelError("font name is empty")
 
     root = Path(cache_dir)
-    root.mkdir(parents=True, exist_ok=True)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise LabelError(f"font cache directory {root} is not writable: {exc}") from exc
     registry = _font_registry(font_dir=font_dir, cache_dir=root)
     if wanted.lower() in registry:
         target_path = Path(registry[wanted.lower()])
