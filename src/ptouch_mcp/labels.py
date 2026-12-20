@@ -238,35 +238,80 @@ def _font_registry(
     return registry
 
 
+_WEIGHT_NAMES = {
+    "thin": 100,
+    "extralight": 200,
+    "light": 300,
+    "regular": 400,
+    "normal": 400,
+    "medium": 500,
+    "semibold": 600,
+    "bold": 700,
+    "extrabold": 800,
+    "black": 900,
+}
+
+
+def _parse_font_spec(spec: str) -> tuple[str, int | None]:
+    """Split `'Cormorant Garamond:700'` or `'Montserrat Bold'` into (family, weight)."""
+    text = spec.strip()
+    if ":" in text:
+        fam, raw_w = text.rsplit(":", 1)
+        raw_w = raw_w.strip().lower()
+        if raw_w.isdigit() and 100 <= int(raw_w) <= 900:
+            return fam.strip(), int(raw_w)
+        if raw_w in _WEIGHT_NAMES:
+            return fam.strip(), _WEIGHT_NAMES[raw_w]
+    return text, None
+
+
 def fetch_google_font(
     family: str,
     cache_dir: str | Path,
     weight: int = 500,
 ) -> Path:
     """Fetch a static TTF from Google Fonts into `cache_dir` (cached on disk)."""
-    name = family.strip()
-    if not name or len(name) > 80:
+    raw_name = family.strip()
+    if not raw_name or len(raw_name) > 80 or "/" in raw_name or "\\" in raw_name or ".." in raw_name:
         raise LabelError(f"invalid Google Font name {family!r}")
+    name, parsed_weight = _parse_font_spec(raw_name)
+    if parsed_weight is not None:
+        weight = parsed_weight
     root = Path(cache_dir)
     root.mkdir(parents=True, exist_ok=True)
     slug = _safe_font_slug(name)
-    dest = root / f"{slug}.ttf"
+    suffix = f"-{weight}" if weight != 500 else ""
+    dest = root / f"{slug}{suffix}.ttf"
     if dest.is_file():
         return dest
 
-    # Try requested weight first (500 holds up well on 1-bit thermal tape), then 400.
+    # Build candidate (family, weight) queries so "Montserrat Bold" works too.
+    candidates: list[tuple[str, int]] = [(name, weight)]
+    if weight != 400:
+        candidates.append((name, 400))
+    parts = name.split()
+    if parsed_weight is None and len(parts) >= 2 and parts[-1].lower() in _WEIGHT_NAMES:
+        candidates.append((" ".join(parts[:-1]), _WEIGHT_NAMES[parts[-1].lower()]))
+
     css = ""
+    chosen_weight = weight
     last_err: Exception | None = None
-    for w in (weight, 400) if weight != 400 else (400,):
+    for fam, w in candidates:
         url = (
             f"https://fonts.googleapis.com/css2?"
-            f"family={urllib.parse.quote_plus(name)}:wght@{w}"
+            f"family={urllib.parse.quote_plus(fam)}:wght@{w}"
         )
         req = urllib.request.Request(url, headers={"User-Agent": "Python-urllib/3.13"})
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 css = resp.read().decode("utf-8", errors="replace")
-            break
+            if "url(https://fonts.gstatic.com/" in css:
+                chosen_weight = w
+                slug = _safe_font_slug(fam)
+                dest = root / f"{slug}{f'-{chosen_weight}' if chosen_weight != 500 else ''}.ttf"
+                if dest.is_file():
+                    return dest
+                break
         except (urllib.error.URLError, TimeoutError) as exc:
             last_err = exc
     if not css:
@@ -432,6 +477,12 @@ def resolve_font(
                 path = wanted
             if Path(path).is_file():
                 return path
+        if cache_dir and not allow_path:
+            if "/" not in wanted and "\\" not in wanted and ".." not in wanted:
+                try:
+                    return str(fetch_google_font(wanted, cache_dir))
+                except LabelError:
+                    pass
         known = ", ".join(sorted(registry or FONT_ALIASES))
         raise LabelError(f"font {wanted!r} not found. Aliases: {known}")
     for path in FONT_CANDIDATES:
