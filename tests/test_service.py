@@ -87,6 +87,16 @@ def test_unknown_font_returns_400(client):
     assert "not found" in resp.json()["detail"]
 
 
+def test_font_path_traversal_is_rejected(client):
+    resp = client.post("/preview", json={"text": "Hello", "font": "/etc/hosts"})
+    assert resp.status_code == 400
+
+
+def test_swatch_rejects_overlong_text(client):
+    resp = client.get("/fonts/swatch", params={"text": "x" * 500})
+    assert resp.status_code == 400
+
+
 def _closed_port() -> int:
     """A port nothing is listening on, so connecting refuses immediately."""
     import socket

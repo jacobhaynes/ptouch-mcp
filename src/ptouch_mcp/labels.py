@@ -9,6 +9,10 @@ from __future__ import annotations
 
 import io
 import json
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -156,12 +160,41 @@ class BuiltLabel:
         return buf.getvalue()
 
 
+_ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_MAX_FONT_BYTES = 5 * 1024 * 1024
+_FONT_MAGICS = (b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf")
+
+
+def _normalize_alias(alias: str) -> str:
+    clean = alias.strip().lower().replace(" ", "-")
+    if not _ALIAS_RE.match(clean):
+        raise LabelError(
+            f"invalid alias {alias!r}; use 1-48 letters, numbers, hyphens, or underscores"
+        )
+    if clean == "default":
+        raise LabelError("cannot override the reserved 'default' alias")
+    return clean
+
+
+def _safe_font_slug(family: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", family.strip().lower()).strip("-")
+    if not slug:
+        raise LabelError(f"invalid font name {family!r}")
+    return slug
+
+
+def _aliases_path(cache_dir: str | Path) -> Path:
+    return Path(cache_dir) / "aliases.json"
+
+
 def _load_font_manifest(font_dir: str | Path | None) -> dict[str, str]:
     """Read optional alias -> filename mappings from `<font_dir>/fonts.json`."""
     if not font_dir:
         return {}
-    root = Path(font_dir)
-    manifest = root / "fonts.json"
+    return _read_manifest_file(Path(font_dir) / "fonts.json", Path(font_dir))
+
+
+def _read_manifest_file(manifest: Path, root: Path) -> dict[str, str]:
     if not manifest.is_file():
         return {}
     try:
@@ -179,15 +212,23 @@ def _load_font_manifest(font_dir: str | Path | None) -> dict[str, str]:
     return out
 
 
-def _font_registry(font_dir: str | Path | None = None) -> dict[str, str]:
-    """Merge built-in aliases, optional fonts.json entries, and font files on disk."""
+def _font_registry(
+    font_dir: str | Path | None = None,
+    cache_dir: str | Path | None = None,
+) -> dict[str, str]:
+    """Merge built-in aliases, fonts.json entries, cached Google Fonts, and user aliases."""
     registry: dict[str, str] = {}
     for name, path in FONT_ALIASES.items():
         if Path(path).is_file():
             registry[name.lower()] = path
-    if font_dir:
-        root = Path(font_dir)
-        for name, path in _load_font_manifest(root).items():
+    for root_raw, manifest_name in (
+        (font_dir, "fonts.json"),
+        (cache_dir, "aliases.json"),
+    ):
+        if not root_raw:
+            continue
+        root = Path(root_raw)
+        for name, path in _read_manifest_file(root / manifest_name, root).items():
             if Path(path).is_file():
                 registry[name] = path
         if root.is_dir():
@@ -197,13 +238,147 @@ def _font_registry(font_dir: str | Path | None = None) -> dict[str, str]:
     return registry
 
 
+def fetch_google_font(
+    family: str,
+    cache_dir: str | Path,
+    weight: int = 500,
+) -> Path:
+    """Fetch a static TTF from Google Fonts into `cache_dir` (cached on disk)."""
+    name = family.strip()
+    if not name or len(name) > 80:
+        raise LabelError(f"invalid Google Font name {family!r}")
+    root = Path(cache_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    slug = _safe_font_slug(name)
+    dest = root / f"{slug}.ttf"
+    if dest.is_file():
+        return dest
+
+    # Try requested weight first (500 holds up well on 1-bit thermal tape), then 400.
+    css = ""
+    last_err: Exception | None = None
+    for w in (weight, 400) if weight != 400 else (400,):
+        url = (
+            f"https://fonts.googleapis.com/css2?"
+            f"family={urllib.parse.quote_plus(name)}:wght@{w}"
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "Python-urllib/3.13"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                css = resp.read().decode("utf-8", errors="replace")
+            break
+        except (urllib.error.URLError, TimeoutError) as exc:
+            last_err = exc
+    if not css:
+        raise LabelError(
+            f"could not fetch Google Font {name!r}: {last_err or 'not found'}"
+        )
+
+    matches = re.findall(r"url\((https://fonts\.gstatic\.com/[^)]+\.ttf)\)", css)
+    if not matches:
+        raise LabelError(f"no downloadable TTF found on Google Fonts for {name!r}")
+
+    ttf_req = urllib.request.Request(matches[0], headers={"User-Agent": "Python-urllib/3.13"})
+    try:
+        with urllib.request.urlopen(ttf_req, timeout=20) as resp:
+            data = resp.read(_MAX_FONT_BYTES + 1)
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise LabelError(f"failed downloading font file for {name!r}: {exc}") from exc
+
+    if len(data) > _MAX_FONT_BYTES:
+        raise LabelError(f"font file for {name!r} exceeds size limit")
+    if data[:4] not in _FONT_MAGICS:
+        raise LabelError(f"downloaded file for {name!r} is not a valid TTF/OTF font")
+
+    tmp = dest.with_suffix(".ttf.tmp")
+    tmp.write_bytes(data)
+    tmp.replace(dest)
+    return dest
+
+
+def set_font_alias(
+    alias: str,
+    font_name: str,
+    font_dir: str | Path | None = None,
+    cache_dir: str | Path | None = None,
+    weight: int = 500,
+) -> dict[str, str]:
+    """Bind a friendly alias to a local font or fetch it from Google Fonts."""
+    if not cache_dir:
+        raise LabelError("PTOUCH_FONT_CACHE_DIR is not configured")
+    clean_alias = _normalize_alias(alias)
+    wanted = font_name.strip()
+    if not wanted:
+        raise LabelError("font name is empty")
+
+    root = Path(cache_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    registry = _font_registry(font_dir=font_dir, cache_dir=root)
+    if wanted.lower() in registry:
+        target_path = Path(registry[wanted.lower()])
+        source = "local"
+    else:
+        target_path = fetch_google_font(wanted, root, weight=weight)
+        source = "google-fonts"
+
+    manifest = _aliases_path(root)
+    existing = _read_manifest_file(manifest, root)
+    # Store relative path when inside cache_dir so volumes stay portable.
+    try:
+        stored = target_path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        stored = str(target_path)
+    existing[clean_alias] = stored
+
+    # Keep stored values relative where possible when re-writing existing entries.
+    compact: dict[str, str] = {}
+    for k, v in existing.items():
+        p = Path(v)
+        try:
+            compact[k] = p.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            compact[k] = v
+
+    tmp = manifest.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(compact, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(manifest)
+    return {
+        "alias": clean_alias,
+        "font": wanted,
+        "file": target_path.name,
+        "source": source,
+    }
+
+
+def delete_font_alias(alias: str, cache_dir: str | Path | None = None) -> bool:
+    """Remove a user-defined alias from `<cache_dir>/aliases.json`."""
+    if not cache_dir:
+        return False
+    clean_alias = _normalize_alias(alias)
+    root = Path(cache_dir)
+    manifest = _aliases_path(root)
+    if not manifest.is_file():
+        return False
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or clean_alias not in raw:
+        return False
+    del raw[clean_alias]
+    tmp = manifest.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(manifest)
+    return True
+
+
 def list_fonts(
     font_dir: str | Path | None = None,
     default_font: str | None = None,
+    cache_dir: str | Path | None = None,
 ) -> list[dict[str, str | bool]]:
     """Return available font aliases without leaking missing system entries."""
-    registry = _font_registry(font_dir)
-    default_path = resolve_font(None, font_dir=font_dir, default_font=default_font)
+    registry = _font_registry(font_dir, cache_dir=cache_dir)
+    default_path = resolve_font(
+        None, font_dir=font_dir, default_font=default_font, cache_dir=cache_dir
+    )
     default_resolved = str(Path(default_path).resolve())
     items: list[dict[str, str | bool]] = []
     for name, path in registry.items():
@@ -230,29 +405,35 @@ def resolve_font(
     spec: str | None,
     font_dir: str | Path | None = None,
     default_font: str | None = None,
+    cache_dir: str | Path | None = None,
+    allow_path: bool = False,
 ) -> str:
-    """Turn a font alias, filename, or path into a usable font file path."""
+    """Turn a font alias (or, when `allow_path=True`, a path) into a font file path."""
     wanted = spec.strip() if spec else ""
     if wanted.lower() == "default":
         wanted = ""
     if not wanted and default_font:
         wanted = default_font.strip()
+        allow_path = True
 
     if wanted:
         key = wanted.lower()
-        registry = _font_registry(font_dir)
+        registry = _font_registry(font_dir, cache_dir=cache_dir)
         if key in registry:
             return registry[key]
-        if key in FONT_ALIASES:
-            path = FONT_ALIASES[key]
-        elif font_dir and not Path(wanted).is_absolute() and (Path(font_dir) / wanted).is_file():
-            path = str(Path(font_dir) / wanted)
-        else:
-            path = wanted
-        if not Path(path).is_file():
-            known = ", ".join(sorted(registry or FONT_ALIASES))
-            raise LabelError(f"font {wanted!r} not found (looked at {path}). Aliases: {known}")
-        return path
+        if allow_path:
+            if key in FONT_ALIASES:
+                path = FONT_ALIASES[key]
+            elif font_dir and not Path(wanted).is_absolute() and (Path(font_dir) / wanted).is_file():
+                path = str(Path(font_dir) / wanted)
+            elif cache_dir and not Path(wanted).is_absolute() and (Path(cache_dir) / wanted).is_file():
+                path = str(Path(cache_dir) / wanted)
+            else:
+                path = wanted
+            if Path(path).is_file():
+                return path
+        known = ", ".join(sorted(registry or FONT_ALIASES))
+        raise LabelError(f"font {wanted!r} not found. Aliases: {known}")
     for path in FONT_CANDIDATES:
         if Path(path).is_file():
             return path
@@ -296,10 +477,13 @@ def render_text(
         return tall.resize((tall.width, height_px), Image.LANCZOS)
 
     def layout(size: int):
-        font = ImageFont.truetype(font_path, size)
-        ascent, _ = font.getmetrics()
-        advance = sum(font.getmetrics())            # natural line height
-        boxes = [font.getbbox(ln) for ln in lines]
+        try:
+            font = ImageFont.truetype(font_path, size)
+            ascent, _ = font.getmetrics()
+            advance = sum(font.getmetrics())            # natural line height
+            boxes = [font.getbbox(ln) for ln in lines]
+        except OSError as exc:
+            raise LabelError(f"could not render with font {Path(font_path).name!r}: {exc}") from exc
         width = max(b[2] - b[0] for b in boxes)
         cap_top = boxes[0][1]                       # ink top of the first line
         baseline_last = (len(lines) - 1) * advance + ascent
@@ -377,6 +561,7 @@ def build(
     x_scale: int = 1,
     font_dir: str | Path | None = None,
     default_font: str | None = None,
+    cache_dir: str | Path | None = None,
 ) -> BuiltLabel:
     """Render `text` for `tape_mm` tape on `model`.
 
@@ -405,7 +590,13 @@ def build(
     image = render_text(
         lines,
         config.print_pins,
-        resolve_font(font, font_dir=font_dir, default_font=default_font),
+        resolve_font(
+            font,
+            font_dir=font_dir,
+            default_font=default_font,
+            cache_dir=cache_dir,
+            allow_path=bool(font and default_font and font == default_font),
+        ),
         align=align,
         pad_px=LEAD_IN_PX,
         x_scale=x_scale,
@@ -429,9 +620,12 @@ def render_swatch(
     font_dir: str | Path | None = None,
     default_font: str | None = None,
     x_scale: int = 1,
+    cache_dir: str | Path | None = None,
 ) -> bytes:
     """Render a specimen PNG showing every available font as a 1-bit label preview."""
-    fonts = list_fonts(font_dir=font_dir, default_font=default_font)
+    fonts = list_fonts(
+        font_dir=font_dir, default_font=default_font, cache_dir=cache_dir
+    )
     # Deduplicate rows that point to the exact same font file while keeping the
     # friendliest alias name first (prefer "default" or manifest aliases over stem).
     seen_files: dict[str, dict[str, str | bool]] = {}
@@ -444,44 +638,58 @@ def render_swatch(
     rows: list[tuple[str, Image.Image]] = []
     for entry in seen_files.values():
         name = str(entry["name"])
-        built = build(
-            text,
-            tape_mm,
-            model,
-            align="left",
-            font=name,
-            x_scale=x_scale,
-            font_dir=font_dir,
-            default_font=default_font,
-        )
+        try:
+            built = build(
+                text,
+                tape_mm,
+                model,
+                align="left",
+                font=name,
+                x_scale=x_scale,
+                font_dir=font_dir,
+                default_font=default_font,
+                cache_dir=cache_dir,
+            )
+        except LabelError:
+            continue
         caption = f"{name} (default)" if entry["default"] and name != "default" else name
-        strip = to_bitmap(built.image).convert("RGB")
+        img = built.image
         if x_scale > 1:
-            # High-res feeds pack x_scale times as many dots along the tape; shrink
-            # horizontally for the swatch so proportions match the printed label.
-            strip = strip.resize((max(1, strip.width // x_scale), strip.height), Image.LANCZOS)
-        rows.append((caption, strip))
+            # High-res feeds pack x_scale times as many dots along the tape; downscale
+            # greyscale first, then threshold so the swatch stays strictly 1-bit.
+            img = img.resize((max(1, img.width // x_scale), img.height), Image.LANCZOS)
+        rows.append((caption, to_bitmap(img).convert("RGB")))
 
-    ui_font_path = resolve_font(None, font_dir=font_dir, default_font=default_font)
+    if not rows:
+        raise LabelError("no loadable fonts available for swatch")
+
+    ui_font_path = resolve_font(
+        None, font_dir=font_dir, default_font=default_font, cache_dir=cache_dir
+    )
     title_font = ImageFont.truetype(ui_font_path, 22)
     label_font = ImageFont.truetype(ui_font_path, 18)
 
     pad = 24
     row_gap = 18
     gutter = 24
-    header_h = 56
+    header_h = 64
+    title = f"P-touch Font Swatch  ·  {tape_mm:g} mm tape  ·  {model.__name__}  ·  1-bit preview"
+    title_w = title_font.getbbox(title)[2]
     name_col_w = max(180, max(label_font.getbbox(name)[2] for name, _ in rows) + 16)
     strip_max_w = max(img.width for _, img in rows)
     strip_h = rows[0][1].height
 
-    canvas_w = pad * 2 + name_col_w + gutter + strip_max_w + 16
-    canvas_h = header_h + pad + len(rows) * (strip_h + row_gap) - row_gap + pad
+    canvas_w = max(
+        pad * 2 + name_col_w + gutter + strip_max_w + 16,
+        pad * 2 + title_w,
+    )
+    canvas_h = header_h + len(rows) * (strip_h + row_gap) - row_gap + pad
     canvas = Image.new("RGB", (canvas_w, canvas_h), (244, 245, 247))
     draw = ImageDraw.Draw(canvas)
 
     draw.text(
         (pad, 18),
-        f"P-touch Font Swatch  ·  {tape_mm:g} mm tape  ·  {model.__name__}  ·  1-bit preview",
+        title,
         font=title_font,
         fill=(30, 34, 40),
     )

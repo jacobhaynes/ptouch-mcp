@@ -171,6 +171,40 @@ def preview_label(
     return MCPImage(data=png, format="png")
 
 
+class FontAliasRequest(BaseModel):
+    alias: str = Field(min_length=1, max_length=48)
+    font: str = Field(min_length=1, max_length=80)
+    weight: int = Field(default=500, ge=100, le=900)
+
+
+@mcp.tool()
+def list_fonts() -> dict:
+    """List available label font aliases."""
+    try:
+        return {"fonts": backend.available_fonts()}
+    except LabelError as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool()
+def set_font_alias(alias: str, font: str, weight: int = 500) -> dict:
+    """Bind a friendly alias to a local font or Google Font (e.g. Lora, Montserrat)."""
+    try:
+        return backend.set_alias(alias, font, weight=weight)
+    except LabelError as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool()
+def delete_font_alias(alias: str) -> dict:
+    """Remove a custom font alias."""
+    try:
+        removed = backend.delete_alias(alias)
+        return {"alias": alias, "removed": removed}
+    except LabelError as exc:
+        return {"error": str(exc)}
+
+
 @mcp.tool()
 def printer_status() -> dict:
     """Whether the printer is reachable and what tape it expects."""
@@ -279,10 +313,32 @@ def fonts_swatch_endpoint(
 ) -> Response:
     """PNG specimen sheet showing every available font as a 1-bit label preview."""
     try:
+        _validate([LabelJob(text, 1)])
         png = backend.swatch(text=text, tape_mm=tape_mm)
     except LabelError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return Response(content=png, media_type="image/png")
+
+
+@app.post("/fonts/alias")
+def set_font_alias_endpoint(req: FontAliasRequest) -> dict:
+    """Bind a custom alias to a local font or fetch it from Google Fonts."""
+    try:
+        return backend.set_alias(req.alias, req.font, weight=req.weight)
+    except LabelError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/fonts/alias/{alias}")
+def delete_font_alias_endpoint(alias: str) -> dict:
+    """Remove a custom user-defined font alias."""
+    try:
+        removed = backend.delete_alias(alias)
+    except LabelError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"alias {alias!r} not found")
+    return {"alias": alias, "removed": True}
 
 
 # The SDK validates the Host header against 127.0.0.1 by default, as DNS-rebinding

@@ -40,6 +40,7 @@ class Config:
     connect_retries: int = 4
     font: str = ""
     font_dir: str = "/fonts"
+    font_cache_dir: str = "/font-cache"
     dry_run_dir: str = "/tmp/ptouch-mcp"
     max_copies: int = 20
     # Labels in one run, copies included. A chained run holds every page open on
@@ -76,6 +77,8 @@ class Config:
             connect_retries=_num("PTOUCH_CONNECT_RETRIES", cls.connect_retries, int),
             font=os.environ.get("PTOUCH_FONT", cls.font),
             font_dir=os.environ.get("PTOUCH_FONT_DIR", "").strip() or cls.font_dir,
+            font_cache_dir=os.environ.get("PTOUCH_FONT_CACHE_DIR", "").strip()
+            or cls.font_cache_dir,
             dry_run_dir=os.environ.get("PTOUCH_DRY_RUN_DIR", cls.dry_run_dir),
             max_copies=_num("PTOUCH_MAX_COPIES", cls.max_copies, int),
             max_labels=_num("PTOUCH_MAX_LABELS", cls.max_labels, int),

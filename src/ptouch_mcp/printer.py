@@ -31,9 +31,11 @@ from .labels import (
     BuiltLabel,
     LabelError,
     build,
+    delete_font_alias,
     list_fonts,
     render_swatch,
     resolve_model,
+    set_font_alias,
     supported_tape_mm,
 )
 
@@ -213,10 +215,27 @@ class Backend:
             x_scale=self.x_scale,
             font_dir=self.cfg.font_dir,
             default_font=self.cfg.font or None,
+            cache_dir=self.cfg.font_cache_dir,
         )
 
     def available_fonts(self) -> list[dict[str, str | bool]]:
-        return list_fonts(font_dir=self.cfg.font_dir, default_font=self.cfg.font or None)
+        return list_fonts(
+            font_dir=self.cfg.font_dir,
+            default_font=self.cfg.font or None,
+            cache_dir=self.cfg.font_cache_dir,
+        )
+
+    def set_alias(self, alias: str, font_name: str, weight: int = 500) -> dict[str, str]:
+        return set_font_alias(
+            alias,
+            font_name,
+            font_dir=self.cfg.font_dir,
+            cache_dir=self.cfg.font_cache_dir,
+            weight=weight,
+        )
+
+    def delete_alias(self, alias: str) -> bool:
+        return delete_font_alias(alias, cache_dir=self.cfg.font_cache_dir)
 
     def swatch(self, text: str = "Garage Bolts", tape_mm: float | None = None) -> bytes:
         return render_swatch(
@@ -226,6 +245,7 @@ class Backend:
             font_dir=self.cfg.font_dir,
             default_font=self.cfg.font or None,
             x_scale=self.x_scale,
+            cache_dir=self.cfg.font_cache_dir,
         )
 
     @property
@@ -426,16 +446,18 @@ class HardwareBackend(Backend):
             return self._status(True, "printing", busy=True)
         try:
             # A probe, not a job: fail fast rather than working through the full
-            # retry schedule while someone waits on an HTTP response.
-            printer, conn = self._connect(retries=1)
-        except PrinterError as exc:
-            return self._status(False, str(exc))
+            # retry schedule while someone waits on an HTTP response. Keep the lock
+            # held through conn.close() so a print job cannot collide with it.
+            try:
+                _printer, conn = self._connect(retries=1)
+            except PrinterError as exc:
+                return self._status(False, str(exc))
+            try:
+                return self._status(True, "printer reachable")
+            finally:
+                conn.close()
         finally:
             self._lock.release()
-        try:
-            return self._status(True, "printer reachable")
-        finally:
-            conn.close()
 
     def emit(self, pages: list[BuiltLabel]) -> tuple[list[str], int]:
         with self._lock:
