@@ -65,3 +65,22 @@ def test_png_round_trips():
 def test_ink_is_actually_drawn():
     darkest, _ = build("III", 24, P710).label.image.convert("L").getextrema()
     assert darkest == 0
+
+
+def test_font_manifest_aliases_and_swatch(tmp_path):
+    import json
+    from ptouch_mcp.labels import list_fonts, render_swatch, resolve_font
+
+    base_font = resolve_font(None)
+    font_file = tmp_path / "CustomBold.ttf"
+    font_file.write_bytes(open(base_font, "rb").read())
+    (tmp_path / "fonts.json").write_text(json.dumps({"bold": "CustomBold.ttf"}))
+
+    assert resolve_font("bold", font_dir=tmp_path) == str(font_file)
+    assert resolve_font("default", font_dir=tmp_path, default_font=str(font_file)) == str(font_file)
+
+    fonts = list_fonts(font_dir=tmp_path, default_font=str(font_file))
+    assert any(f["name"] == "bold" and f["default"] is True for f in fonts)
+
+    swatch_png = render_swatch("Garage Bolts", 12, P710, font_dir=tmp_path, default_font=str(font_file))
+    assert swatch_png[:8] == b"\x89PNG\r\n\x1a\n"

@@ -61,6 +61,32 @@ def test_preview_returns_png_and_prints_nothing(client, tmp_path):
     assert list(tmp_path.glob("*.png")) == []
 
 
+def test_get_preview_returns_png_and_supports_font(client, tmp_path):
+    resp = client.get("/preview", params={"text": "Garage Bolts", "tape_mm": 12, "font": "default"})
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/png"
+    assert resp.content[:8] == b"\x89PNG\r\n\x1a\n"
+    assert list(tmp_path.glob("*.png")) == []
+
+
+def test_fonts_and_swatch_endpoints(client):
+    resp = client.get("/fonts")
+    assert resp.status_code == 200
+    assert isinstance(resp.json()["fonts"], list)
+    assert len(resp.json()["fonts"]) >= 1
+
+    swatch = client.get("/fonts/swatch", params={"text": "Sample", "tape_mm": 12})
+    assert swatch.status_code == 200
+    assert swatch.headers["content-type"] == "image/png"
+    assert swatch.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_unknown_font_returns_400(client):
+    resp = client.post("/preview", json={"text": "Hello", "font": "no-such-font"})
+    assert resp.status_code == 400
+    assert "not found" in resp.json()["detail"]
+
+
 def _closed_port() -> int:
     """A port nothing is listening on, so connecting refuses immediately."""
     import socket

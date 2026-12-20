@@ -48,6 +48,7 @@ class LabelRequest(BaseModel):
     copies: int = 1
     tape_mm: float | None = None
     align: str = "center"
+    font: str | None = None
 
     @model_validator(mode="after")
     def _one_or_the_other(self) -> "LabelRequest":
@@ -84,18 +85,28 @@ def _validate(jobs: list[LabelJob]) -> None:
         )
 
 
-def do_print(jobs: list[LabelJob], tape_mm: float | None = None, align: str = "center") -> dict:
+def do_print(
+    jobs: list[LabelJob],
+    tape_mm: float | None = None,
+    align: str = "center",
+    font: str | None = None,
+) -> dict:
     _validate(jobs)
-    result = backend.print(jobs, tape_mm=tape_mm, align=align)
+    result = backend.print(jobs, tape_mm=tape_mm, align=align, font=font)
     out = result.as_dict()
     if len(jobs) == 1:
         out["text"] = jobs[0].text
     return out
 
 
-def do_render(text: str, tape_mm: float | None = None, align: str = "center"):
+def do_render(
+    text: str,
+    tape_mm: float | None = None,
+    align: str = "center",
+    font: str | None = None,
+):
     _validate([LabelJob(text, 1)])
-    built = backend.build(text, tape_mm, align)
+    built = backend.build(text, tape_mm, align, font=font)
     w, h = built.size_mm
     meta = {
         "tape_mm": built.tape_mm,
@@ -119,29 +130,42 @@ mcp = MCPServer("ptouch", version="0.1.0")
 
 
 @mcp.tool()
-def print_label(text: str, copies: int = 1, tape_mm: float | None = None) -> dict:
+def print_label(
+    text: str,
+    copies: int = 1,
+    tape_mm: float | None = None,
+    font: str | None = None,
+) -> dict:
     """Print a label on the Brother P-touch. Newlines make multiple lines."""
     try:
-        return do_print([LabelJob(text, copies)], tape_mm=tape_mm)
+        return do_print([LabelJob(text, copies)], tape_mm=tape_mm, font=font)
     except (LabelError, PrinterError) as exc:
         return {"error": str(exc)}
 
 
 @mcp.tool()
-def print_labels(texts: list[str], tape_mm: float | None = None) -> dict:
+def print_labels(
+    texts: list[str],
+    tape_mm: float | None = None,
+    font: str | None = None,
+) -> dict:
     """Print several labels as one run; use for more than one. Wastes one tape
     offcut rather than one each. Repeat a string for copies."""
     try:
-        return do_print([LabelJob(t, 1) for t in texts], tape_mm=tape_mm)
+        return do_print([LabelJob(t, 1) for t in texts], tape_mm=tape_mm, font=font)
     except (LabelError, PrinterError) as exc:
         return {"error": str(exc)}
 
 
 @mcp.tool()
-def preview_label(text: str, tape_mm: float | None = None) -> MCPImage | dict:
+def preview_label(
+    text: str,
+    tape_mm: float | None = None,
+    font: str | None = None,
+) -> MCPImage | dict:
     """Show what a label would look like without printing it."""
     try:
-        png, _ = do_render(text, tape_mm=tape_mm)
+        png, _ = do_render(text, tape_mm=tape_mm, font=font)
     except (LabelError, PrinterError) as exc:
         return {"error": str(exc)}
     return MCPImage(data=png, format="png")
@@ -191,18 +215,21 @@ def status() -> dict:
 @app.post("/print")
 def print_endpoint(req: LabelRequest) -> dict:
     try:
-        return do_print(req.jobs(), tape_mm=req.tape_mm, align=req.align)
+        return do_print(req.jobs(), tape_mm=req.tape_mm, align=req.align, font=req.font)
     except LabelError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except PrinterError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
-@app.post("/preview")
-def preview_endpoint(req: LabelRequest) -> Response:
-    """PNG of the label. Metadata rides along in X-Label-* headers."""
+def _preview_response(
+    text: str,
+    tape_mm: float | None = None,
+    align: str = "center",
+    font: str | None = None,
+) -> Response:
     try:
-        png, meta = do_render(req.jobs()[0].text, tape_mm=req.tape_mm, align=req.align)
+        png, meta = do_render(text, tape_mm=tape_mm, align=align, font=font)
     except LabelError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return Response(
@@ -215,6 +242,47 @@ def preview_endpoint(req: LabelRequest) -> Response:
             "X-Label-Size-Mm": f"{meta['size_mm'][0]}x{meta['size_mm'][1]}",
         },
     )
+
+
+@app.post("/preview")
+def preview_endpoint(req: LabelRequest) -> Response:
+    """PNG of the label. Metadata rides along in X-Label-* headers."""
+    return _preview_response(
+        req.jobs()[0].text, tape_mm=req.tape_mm, align=req.align, font=req.font
+    )
+
+
+@app.get("/preview")
+def preview_get_endpoint(
+    text: str,
+    tape_mm: float | None = None,
+    align: str = "center",
+    font: str | None = None,
+) -> Response:
+    """Browser-friendly PNG preview of a label without printing."""
+    return _preview_response(text, tape_mm=tape_mm, align=align, font=font)
+
+
+@app.get("/fonts")
+def fonts_endpoint() -> dict:
+    """Available font aliases discovered from PTOUCH_FONT_DIR and built-in defaults."""
+    try:
+        return {"fonts": backend.available_fonts()}
+    except LabelError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/fonts/swatch")
+def fonts_swatch_endpoint(
+    text: str = "Garage Bolts",
+    tape_mm: float | None = None,
+) -> Response:
+    """PNG specimen sheet showing every available font as a 1-bit label preview."""
+    try:
+        png = backend.swatch(text=text, tape_mm=tape_mm)
+    except LabelError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return Response(content=png, media_type="image/png")
 
 
 # The SDK validates the Host header against 127.0.0.1 by default, as DNS-rebinding

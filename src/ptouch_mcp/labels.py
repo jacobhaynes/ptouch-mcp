@@ -8,6 +8,7 @@ font, pick a tape, hand back something printable (and previewable).
 from __future__ import annotations
 
 import io
+import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -155,13 +156,102 @@ class BuiltLabel:
         return buf.getvalue()
 
 
-def resolve_font(spec: str | None) -> str:
-    """Turn PTOUCH_FONT into a usable path: an alias, a path, or the best default."""
-    if spec:
-        path = FONT_ALIASES.get(spec.strip().lower(), spec)
+def _load_font_manifest(font_dir: str | Path | None) -> dict[str, str]:
+    """Read optional alias -> filename mappings from `<font_dir>/fonts.json`."""
+    if not font_dir:
+        return {}
+    root = Path(font_dir)
+    manifest = root / "fonts.json"
+    if not manifest.is_file():
+        return {}
+    try:
+        raw = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise LabelError(f"could not read font manifest {manifest}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise LabelError(f"font manifest {manifest} must be a JSON object")
+    out: dict[str, str] = {}
+    for alias, target in raw.items():
+        if not isinstance(alias, str) or not isinstance(target, str):
+            continue
+        p = Path(target)
+        out[alias.strip().lower()] = str(p if p.is_absolute() else root / p)
+    return out
+
+
+def _font_registry(font_dir: str | Path | None = None) -> dict[str, str]:
+    """Merge built-in aliases, optional fonts.json entries, and font files on disk."""
+    registry: dict[str, str] = {}
+    for name, path in FONT_ALIASES.items():
+        if Path(path).is_file():
+            registry[name.lower()] = path
+    if font_dir:
+        root = Path(font_dir)
+        for name, path in _load_font_manifest(root).items():
+            if Path(path).is_file():
+                registry[name] = path
+        if root.is_dir():
+            for entry in sorted(root.iterdir()):
+                if entry.is_file() and entry.suffix.lower() in {".ttf", ".otf"}:
+                    registry.setdefault(entry.stem.lower(), str(entry))
+    return registry
+
+
+def list_fonts(
+    font_dir: str | Path | None = None,
+    default_font: str | None = None,
+) -> list[dict[str, str | bool]]:
+    """Return available font aliases without leaking missing system entries."""
+    registry = _font_registry(font_dir)
+    default_path = resolve_font(None, font_dir=font_dir, default_font=default_font)
+    default_resolved = str(Path(default_path).resolve())
+    items: list[dict[str, str | bool]] = []
+    for name, path in registry.items():
+        resolved = str(Path(path).resolve())
+        items.append(
+            {
+                "name": name,
+                "file": Path(path).name,
+                "default": resolved == default_resolved,
+            }
+        )
+    if not items:
+        items.append(
+            {
+                "name": "default",
+                "file": Path(default_path).name,
+                "default": True,
+            }
+        )
+    return items
+
+
+def resolve_font(
+    spec: str | None,
+    font_dir: str | Path | None = None,
+    default_font: str | None = None,
+) -> str:
+    """Turn a font alias, filename, or path into a usable font file path."""
+    wanted = spec.strip() if spec else ""
+    if wanted.lower() == "default":
+        wanted = ""
+    if not wanted and default_font:
+        wanted = default_font.strip()
+
+    if wanted:
+        key = wanted.lower()
+        registry = _font_registry(font_dir)
+        if key in registry:
+            return registry[key]
+        if key in FONT_ALIASES:
+            path = FONT_ALIASES[key]
+        elif font_dir and not Path(wanted).is_absolute() and (Path(font_dir) / wanted).is_file():
+            path = str(Path(font_dir) / wanted)
+        else:
+            path = wanted
         if not Path(path).is_file():
-            known = ", ".join(sorted(FONT_ALIASES))
-            raise LabelError(f"font {spec!r} not found (looked at {path}). Aliases: {known}")
+            known = ", ".join(sorted(registry or FONT_ALIASES))
+            raise LabelError(f"font {wanted!r} not found (looked at {path}). Aliases: {known}")
         return path
     for path in FONT_CANDIDATES:
         if Path(path).is_file():
@@ -285,6 +375,8 @@ def build(
     align: str = "center",
     font: str | None = None,
     x_scale: int = 1,
+    font_dir: str | Path | None = None,
+    default_font: str | None = None,
 ) -> BuiltLabel:
     """Render `text` for `tape_mm` tape on `model`.
 
@@ -313,7 +405,7 @@ def build(
     image = render_text(
         lines,
         config.print_pins,
-        resolve_font(font),
+        resolve_font(font, font_dir=font_dir, default_font=default_font),
         align=align,
         pad_px=LEAD_IN_PX,
         x_scale=x_scale,
@@ -328,3 +420,92 @@ def build(
         dpi=dpi,
         x_scale=x_scale,
     )
+
+
+def render_swatch(
+    text: str,
+    tape_mm: float,
+    model: type[LabelPrinter],
+    font_dir: str | Path | None = None,
+    default_font: str | None = None,
+    x_scale: int = 1,
+) -> bytes:
+    """Render a specimen PNG showing every available font as a 1-bit label preview."""
+    fonts = list_fonts(font_dir=font_dir, default_font=default_font)
+    # Deduplicate rows that point to the exact same font file while keeping the
+    # friendliest alias name first (prefer "default" or manifest aliases over stem).
+    seen_files: dict[str, dict[str, str | bool]] = {}
+    for entry in fonts:
+        fname = str(entry["file"])
+        if fname not in seen_files:
+            seen_files[fname] = entry
+        elif entry["default"] and not seen_files[fname]["default"]:
+            seen_files[fname] = entry
+    rows: list[tuple[str, Image.Image]] = []
+    for entry in seen_files.values():
+        name = str(entry["name"])
+        built = build(
+            text,
+            tape_mm,
+            model,
+            align="left",
+            font=name,
+            x_scale=x_scale,
+            font_dir=font_dir,
+            default_font=default_font,
+        )
+        caption = f"{name} (default)" if entry["default"] and name != "default" else name
+        strip = to_bitmap(built.image).convert("RGB")
+        if x_scale > 1:
+            # High-res feeds pack x_scale times as many dots along the tape; shrink
+            # horizontally for the swatch so proportions match the printed label.
+            strip = strip.resize((max(1, strip.width // x_scale), strip.height), Image.LANCZOS)
+        rows.append((caption, strip))
+
+    ui_font_path = resolve_font(None, font_dir=font_dir, default_font=default_font)
+    title_font = ImageFont.truetype(ui_font_path, 22)
+    label_font = ImageFont.truetype(ui_font_path, 18)
+
+    pad = 24
+    row_gap = 18
+    gutter = 24
+    header_h = 56
+    name_col_w = max(180, max(label_font.getbbox(name)[2] for name, _ in rows) + 16)
+    strip_max_w = max(img.width for _, img in rows)
+    strip_h = rows[0][1].height
+
+    canvas_w = pad * 2 + name_col_w + gutter + strip_max_w + 16
+    canvas_h = header_h + pad + len(rows) * (strip_h + row_gap) - row_gap + pad
+    canvas = Image.new("RGB", (canvas_w, canvas_h), (244, 245, 247))
+    draw = ImageDraw.Draw(canvas)
+
+    draw.text(
+        (pad, 18),
+        f"P-touch Font Swatch  ·  {tape_mm:g} mm tape  ·  {model.__name__}  ·  1-bit preview",
+        font=title_font,
+        fill=(30, 34, 40),
+    )
+
+    y = header_h
+    for name, strip in rows:
+        bbox = label_font.getbbox(name)
+        text_h = bbox[3] - bbox[1]
+        draw.text(
+            (pad, y + (strip_h - text_h) // 2 - bbox[1]),
+            name,
+            font=label_font,
+            fill=(55, 65, 81),
+        )
+        x = pad + name_col_w + gutter
+        # Subtle border simulating laminated tape edge against the light card.
+        draw.rectangle(
+            [x - 1, y - 1, x + strip.width, y + strip.height],
+            outline=(180, 186, 196),
+            width=1,
+        )
+        canvas.paste(strip, (x, y))
+        y += strip_h + row_gap
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG")
+    return buf.getvalue()

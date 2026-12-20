@@ -27,7 +27,15 @@ from ptouch import (
 )
 
 from .config import Config
-from .labels import BuiltLabel, LabelError, build, resolve_model, supported_tape_mm
+from .labels import (
+    BuiltLabel,
+    LabelError,
+    build,
+    list_fonts,
+    render_swatch,
+    resolve_model,
+    supported_tape_mm,
+)
 
 log = logging.getLogger(__name__)
 
@@ -189,13 +197,34 @@ class Backend:
     def supported_tape_mm(self) -> list[float]:
         return supported_tape_mm(self.model)
 
-    def build(self, text: str, tape_mm: float | None, align: str = "center") -> BuiltLabel:
+    def build(
+        self,
+        text: str,
+        tape_mm: float | None,
+        align: str = "center",
+        font: str | None = None,
+    ) -> BuiltLabel:
         return build(
             text,
             tape_mm if tape_mm is not None else self.cfg.tape_mm,
             self.model,
             align=align,
-            font=self.cfg.font or None,
+            font=font or self.cfg.font or None,
+            x_scale=self.x_scale,
+            font_dir=self.cfg.font_dir,
+            default_font=self.cfg.font or None,
+        )
+
+    def available_fonts(self) -> list[dict[str, str | bool]]:
+        return list_fonts(font_dir=self.cfg.font_dir, default_font=self.cfg.font or None)
+
+    def swatch(self, text: str = "Garage Bolts", tape_mm: float | None = None) -> bytes:
+        return render_swatch(
+            text,
+            tape_mm if tape_mm is not None else self.cfg.tape_mm,
+            self.model,
+            font_dir=self.cfg.font_dir,
+            default_font=self.cfg.font or None,
             x_scale=self.x_scale,
         )
 
@@ -234,6 +263,7 @@ class Backend:
         jobs: list[LabelJob],
         tape_mm: float | None = None,
         align: str = "center",
+        font: str | None = None,
     ) -> PrintResult:
         """Print a batch: each job's text, repeated for its copies, in order.
 
@@ -243,7 +273,7 @@ class Backend:
         """
         if not jobs:
             raise LabelError("nothing to print")
-        builts = [self.build(job.text, tape_mm, align) for job in jobs]
+        builts = [self.build(job.text, tape_mm, align, font=font) for job in jobs]
 
         # One page per physical label, sharing each job's rendered pixels.
         pages: list[BuiltLabel] = []
