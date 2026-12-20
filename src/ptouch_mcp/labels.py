@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
+import segno
 from ptouch import (
     PTE550W,
     PTP750W,
@@ -594,6 +595,56 @@ def render_text(
     return img
 
 
+def render_qr(data: str, height_px: int, x_scale: int = 1) -> Image.Image:
+    """Render a QR code fitted to `height_px` without antialiasing.
+
+    Encodes at error correction M, falling back to L if the payload would be too
+    dense for at least one dot per module on the available tape height. Module
+    width scales by `x_scale` so high-resolution feeds print a geometric square.
+    """
+    if not data:
+        raise LabelError("qr data is empty")
+    usable_h = height_px - 2 * EDGE_GUARD_PX
+    rows: list[list[int]] | None = None
+    mod_h = 0
+    last_err: Exception | None = None
+    for level in ("m", "l"):
+        try:
+            code = segno.make(data, error=level, micro=False)
+        except ValueError as exc:
+            last_err = exc
+            continue
+        candidate_rows = [list(r) for r in code.matrix_iter(scale=1, border=1)]
+        candidate_mod_h = usable_h // len(candidate_rows)
+        if candidate_mod_h >= 1:
+            rows = candidate_rows
+            mod_h = candidate_mod_h
+            break
+    if rows is None or mod_h < 1:
+        detail = f": {last_err}" if last_err else ""
+        raise LabelError(
+            f"QR payload is too dense to fit in {height_px} printable dots{detail}"
+        )
+
+    n_rows = len(rows)
+    n_cols = len(rows[0])
+    mod_w = mod_h * x_scale
+    qr_h = n_rows * mod_h
+    qr_w = n_cols * mod_w
+    img = Image.new("L", (qr_w, height_px), 255)
+    draw = ImageDraw.Draw(img)
+    y_offset = (height_px - qr_h) // 2
+    for r, row in enumerate(rows):
+        y0 = y_offset + r * mod_h
+        y1 = y0 + mod_h - 1
+        for c, dark in enumerate(row):
+            if dark:
+                x0 = c * mod_w
+                x1 = x0 + mod_w - 1
+                draw.rectangle([x0, y0, x1, y1], fill=0)
+    return img
+
+
 def resolve_model(name: str) -> type[LabelPrinter]:
     try:
         return MODELS[name.upper()]
@@ -619,15 +670,19 @@ def build(
     font_dir: str | Path | None = None,
     default_font: str | None = None,
     cache_dir: str | Path | None = None,
+    qr: str | None = None,
 ) -> BuiltLabel:
-    """Render `text` for `tape_mm` tape on `model`.
+    """Render `text` and/or `qr` for `tape_mm` tape on `model`.
 
     Height comes from the printer's own pin configuration for that tape -- the
     printable dot count, which is narrower than the tape itself because the edge
     pins are unused.
     """
     lines = [ln for ln in text.splitlines() if ln.strip()]
-    if not lines:
+    qr_data = qr.strip() if qr is not None else ""
+    if qr is not None and not qr_data:
+        raise LabelError("qr data is empty")
+    if not lines and not qr_data:
         raise LabelError("label text is empty")
     if align not in ALIGNMENTS:
         raise LabelError(f"align must be one of {', '.join(ALIGNMENTS)}")
@@ -644,20 +699,50 @@ def build(
         )
 
     dpi = model.RESOLUTION_DPI
-    image = render_text(
-        lines,
-        config.print_pins,
-        resolve_font(
-            font,
-            font_dir=font_dir,
-            default_font=default_font,
-            cache_dir=cache_dir,
-            allow_path=bool(font and default_font and font == default_font),
-        ),
-        align=align,
-        pad_px=LEAD_IN_PX,
-        x_scale=x_scale,
-    )
+    if qr_data:
+        qr_img = render_qr(qr_data, config.print_pins, x_scale=x_scale)
+        pad = LEAD_IN_PX * x_scale
+        if lines:
+            text_img = render_text(
+                lines,
+                config.print_pins,
+                resolve_font(
+                    font,
+                    font_dir=font_dir,
+                    default_font=default_font,
+                    cache_dir=cache_dir,
+                    allow_path=bool(font and default_font and font == default_font),
+                ),
+                align=align,
+                pad_px=0,
+                x_scale=x_scale,
+            )
+            gap = max(8, LEAD_IN_PX) * x_scale
+            image = Image.new(
+                "L",
+                (pad + qr_img.width + gap + text_img.width + pad, config.print_pins),
+                255,
+            )
+            image.paste(qr_img, (pad, 0))
+            image.paste(text_img, (pad + qr_img.width + gap, 0))
+        else:
+            image = Image.new("L", (pad + qr_img.width + pad, config.print_pins), 255)
+            image.paste(qr_img, (pad, 0))
+    else:
+        image = render_text(
+            lines,
+            config.print_pins,
+            resolve_font(
+                font,
+                font_dir=font_dir,
+                default_font=default_font,
+                cache_dir=cache_dir,
+                allow_path=bool(font and default_font and font == default_font),
+            ),
+            align=align,
+            pad_px=LEAD_IN_PX,
+            x_scale=x_scale,
+        )
     label = Label(image, tape_cls)
     return BuiltLabel(
         label=label,

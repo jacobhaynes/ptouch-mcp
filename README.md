@@ -73,14 +73,18 @@ cannot pass through USB at all.
 
 | Method | Path | Body / notes |
 | --- | --- | --- |
-| `POST` | `/print` | One label: `{"text": "...", "copies": 1, "tape_mm": null, "align": "center"}` |
-| | | A run: `{"labels": ["a", "b", {"text": "c", "copies": 2}]}` — see [Batches](#batches). |
+| `POST` | `/print` | One label: `{"text": "...", "qr": "...", "copies": 1, "tape_mm": null, "align": "center"}` (either `text`, `qr`, or both) |
+| | | A run: `{"labels": ["a", {"text": "b", "qr": "https://example.com"}, {"text": "c", "copies": 2}]}` — see [Batches](#batches). |
 | `POST` | `/preview` | Same body. Returns `image/png`; prints nothing. |
+| `GET` | `/preview` | Query params: `text`, `qr`, `tape_mm`, `align`, `font`. Returns `image/png`. |
 | `GET` | `/status` | Printer reachable, model, tape widths it accepts, and whether a job is in flight (`busy`). |
 | `GET` | `/healthz` | Liveness. |
 
-`text` may contain newlines for multi-line labels. Give either `text` or `labels`, not
-both. Every label in a run shares the request's `tape_mm` and `align`.
+`text` may contain newlines for multi-line labels. `qr` renders any string (1–512 chars)
+as a crisp unantialiased QR code, alone or to the left of `text`. High-res (`x_scale=2`)
+feeds scale module widths by 2x so printed QR codes stay square. Give either single-label
+fields (`text`/`qr`) or `labels`, not both. Every label in a run shares the request's
+`tape_mm` and `align`.
 
 The response reports `tape_used_mm` and `tape_saved_mm` so the saving is visible.
 Both are estimates: they count the leaders a run avoids, and ignore the few millimetres

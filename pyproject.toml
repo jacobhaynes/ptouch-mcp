@@ -11,6 +11,7 @@ dependencies = [
     "pillow>=10.4",
     "mcp>=2.0",
     "pyusb>=1.2",
+    "segno>=1.6",
     # PT-P710BT support is on main but not in the 1.1.0 release (Feb 2026), so this
     # is pinned to a commit. Move to a PyPI version once one ships with PTP710BT.
     "ptouch @ git+https://github.com/nbuchwitz/ptouch@67a5bd4313efd468a9a383d9c4e88d5130e2d716",

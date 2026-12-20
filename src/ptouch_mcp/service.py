@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
 from mcp.server.mcpserver import MCPServer, Image as MCPImage
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from .config import Config
 from .labels import LabelError
@@ -27,21 +27,27 @@ backend = make_backend(cfg)
 
 
 class LabelItem(BaseModel):
-    text: str = Field(min_length=1)
+    text: str | None = None
+    qr: Annotated[str, Field(min_length=1, max_length=512)] | None = None
     copies: int = 1
+
+    @model_validator(mode="after")
+    def _text_or_qr(self) -> "LabelItem":
+        if (self.text is None or self.text == "") and self.qr is None:
+            raise ValueError('give "text", "qr", or both')
+        return self
 
 
 class LabelRequest(BaseModel):
     """One label, or a batch of them.
 
-    `text` is the original single-label form and still works. `labels` prints a
-    run: a list of strings, or of {text, copies} objects when some of them need
-    more than one. Exactly one of the two.
+    `text` and/or `qr` is the single-label form. `labels` prints a run: a list
+    of strings, or of {text?, qr?, copies?} objects when some need QR codes or
+    multiple copies. Do not combine single-label fields with `labels`.
     """
 
-    # Optional, but still non-empty when given: an empty string was a 422 before
-    # batches existed and stays one.
-    text: Annotated[str, Field(min_length=1)] | None = None
+    text: str | None = None
+    qr: Annotated[str, Field(min_length=1, max_length=512)] | None = None
     labels: Annotated[
         list[Annotated[str, Field(min_length=1)] | LabelItem], Field(min_length=1)
     ] | None = None
@@ -52,15 +58,20 @@ class LabelRequest(BaseModel):
 
     @model_validator(mode="after")
     def _one_or_the_other(self) -> "LabelRequest":
-        if (self.text is None) == (self.labels is None):
-            raise ValueError('give either "text" or "labels"')
+        has_single = self.text is not None or self.qr is not None
+        if has_single == (self.labels is not None):
+            raise ValueError('give either "text"/"qr" or "labels"')
+        if has_single and (self.text is None or self.text == "") and self.qr is None:
+            raise ValueError('give "text", "qr", or both')
         return self
 
     def jobs(self) -> list[LabelJob]:
         if self.labels is None:
-            return [LabelJob(self.text or "", self.copies)]
+            return [LabelJob(self.text or "", self.copies, qr=self.qr)]
         return [
-            LabelJob(item, 1) if isinstance(item, str) else LabelJob(item.text, item.copies)
+            LabelJob(item, 1)
+            if isinstance(item, str)
+            else LabelJob(item.text or "", item.copies, qr=item.qr)
             for item in self.labels
         ]
 
@@ -71,6 +82,8 @@ def _validate(jobs: list[LabelJob]) -> None:
     for job in jobs:
         if len(job.text) > cfg.max_text:
             raise LabelError(f"text must be {cfg.max_text} characters or fewer")
+        if job.qr is not None and len(job.qr) > 512:
+            raise LabelError("qr must be 512 characters or fewer")
         if job.copies < 1:
             raise LabelError("copies must be at least 1")
         if job.copies > cfg.max_copies:
@@ -96,17 +109,20 @@ def do_print(
     out = result.as_dict()
     if len(jobs) == 1:
         out["text"] = jobs[0].text
+        if jobs[0].qr is not None:
+            out["qr"] = jobs[0].qr
     return out
 
 
 def do_render(
-    text: str,
+    text: str = "",
     tape_mm: float | None = None,
     align: str = "center",
     font: str | None = None,
+    qr: str | None = None,
 ):
-    _validate([LabelJob(text, 1)])
-    built = backend.build(text, tape_mm, align, font=font)
+    _validate([LabelJob(text, 1, qr=qr)])
+    built = backend.build(text, tape_mm, align, font=font, qr=qr)
     w, h = built.size_mm
     meta = {
         "tape_mm": built.tape_mm,
@@ -131,41 +147,55 @@ mcp = MCPServer("ptouch", version="0.1.0")
 
 @mcp.tool()
 def print_label(
-    text: str,
+    text: str = "",
     copies: int = 1,
     tape_mm: float | None = None,
     font: str | None = None,
+    qr: str | None = None,
 ) -> dict:
-    """Print a label on the Brother P-touch. Newlines make multiple lines."""
+    """Print a label with text and/or a QR code. Newlines make multiple lines."""
     try:
-        return do_print([LabelJob(text, copies)], tape_mm=tape_mm, font=font)
+        return do_print([LabelJob(text, copies, qr=qr)], tape_mm=tape_mm, font=font)
     except (LabelError, PrinterError) as exc:
         return {"error": str(exc)}
 
 
 @mcp.tool()
 def print_labels(
-    texts: list[str],
+    texts: list[str] | None = None,
     tape_mm: float | None = None,
     font: str | None = None,
+    items: list[dict] | None = None,
 ) -> dict:
-    """Print several labels as one run; use for more than one. Wastes one tape
-    offcut rather than one each. Repeat a string for copies."""
+    """Print several labels as one run. Pass `texts` or `items` ({text?, qr?, copies?})."""
     try:
-        return do_print([LabelJob(t, 1) for t in texts], tape_mm=tape_mm, font=font)
+        if (texts is None) == (items is None):
+            raise LabelError('give either "texts" or "items"')
+        if items is not None:
+            jobs = []
+            for raw in items:
+                try:
+                    item = LabelItem.model_validate(raw)
+                except ValidationError as exc:
+                    raise LabelError(str(exc)) from exc
+                jobs.append(LabelJob(item.text or "", item.copies, qr=item.qr))
+        else:
+            jobs = [LabelJob(t, 1) for t in (texts or [])]
+        return do_print(jobs, tape_mm=tape_mm, font=font)
     except (LabelError, PrinterError) as exc:
         return {"error": str(exc)}
 
 
 @mcp.tool()
 def preview_label(
-    text: str,
+    text: str = "",
     tape_mm: float | None = None,
     font: str | None = None,
+    qr: str | None = None,
 ) -> MCPImage | dict:
-    """Show what a label would look like without printing it."""
+    """Show what a text and/or QR label would look like without printing it."""
     try:
-        png, _ = do_render(text, tape_mm=tape_mm, font=font)
+        png, _ = do_render(text, tape_mm=tape_mm, font=font, qr=qr)
     except (LabelError, PrinterError) as exc:
         return {"error": str(exc)}
     return MCPImage(data=png, format="png")
@@ -257,13 +287,14 @@ def print_endpoint(req: LabelRequest) -> dict:
 
 
 def _preview_response(
-    text: str,
+    text: str = "",
     tape_mm: float | None = None,
     align: str = "center",
     font: str | None = None,
+    qr: str | None = None,
 ) -> Response:
     try:
-        png, meta = do_render(text, tape_mm=tape_mm, align=align, font=font)
+        png, meta = do_render(text, tape_mm=tape_mm, align=align, font=font, qr=qr)
     except LabelError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return Response(
@@ -281,20 +312,22 @@ def _preview_response(
 @app.post("/preview")
 def preview_endpoint(req: LabelRequest) -> Response:
     """PNG of the label. Metadata rides along in X-Label-* headers."""
+    job = req.jobs()[0]
     return _preview_response(
-        req.jobs()[0].text, tape_mm=req.tape_mm, align=req.align, font=req.font
+        job.text, tape_mm=req.tape_mm, align=req.align, font=req.font, qr=job.qr
     )
 
 
 @app.get("/preview")
 def preview_get_endpoint(
-    text: str,
+    text: str = "",
     tape_mm: float | None = None,
     align: str = "center",
     font: str | None = None,
+    qr: str | None = None,
 ) -> Response:
     """Browser-friendly PNG preview of a label without printing."""
-    return _preview_response(text, tape_mm=tape_mm, align=align, font=font)
+    return _preview_response(text, tape_mm=tape_mm, align=align, font=font, qr=qr)
 
 
 @app.get("/fonts")

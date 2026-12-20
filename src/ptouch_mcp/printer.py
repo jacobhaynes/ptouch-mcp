@@ -106,10 +106,11 @@ LEADER_MM = 24.0
 
 @dataclass(frozen=True)
 class LabelJob:
-    """One entry in a batch: what it says, and how many of it to print."""
+    """One entry in a batch: what it says, optional QR payload, and copies."""
 
-    text: str
+    text: str = ""
     copies: int = 1
+    qr: str | None = None
 
 
 @dataclass
@@ -141,14 +142,16 @@ class PrintResult:
         return self.printed_mm + self.leaders * LEADER_MM
 
     def as_dict(self) -> dict:
-        labels = [
-            {
+        labels = []
+        for job, b in zip(self.jobs, self.builts):
+            entry: dict = {
                 "text": job.text,
                 "copies": job.copies,
                 "size_mm": [round(b.size_mm[0], 1), round(b.size_mm[1], 1)],
             }
-            for job, b in zip(self.jobs, self.builts)
-        ]
+            if job.qr is not None:
+                entry["qr"] = job.qr
+            labels.append(entry)
         out: dict = {
             "copies": self.copies,
             "tape_mm": self.tape_mm,
@@ -205,6 +208,7 @@ class Backend:
         tape_mm: float | None,
         align: str = "center",
         font: str | None = None,
+        qr: str | None = None,
     ) -> BuiltLabel:
         return build(
             text,
@@ -216,6 +220,7 @@ class Backend:
             font_dir=self.cfg.font_dir,
             default_font=self.cfg.font or None,
             cache_dir=self.cfg.font_cache_dir,
+            qr=qr,
         )
 
     def available_fonts(self) -> list[dict[str, str | bool]]:
@@ -293,7 +298,10 @@ class Backend:
         """
         if not jobs:
             raise LabelError("nothing to print")
-        builts = [self.build(job.text, tape_mm, align, font=font) for job in jobs]
+        builts = [
+            self.build(job.text, tape_mm, align, font=font, qr=job.qr)
+            for job in jobs
+        ]
 
         # One page per physical label, sharing each job's rendered pixels.
         pages: list[BuiltLabel] = []

@@ -450,3 +450,104 @@ def test_a_batch_opens_one_connection_for_the_whole_run(monkeypatch):
 
     assert len(opened) == 1
     assert sum(1 for c in calls if c[0] == "print") == 4
+
+
+# --- QR codes --------------------------------------------------------------
+
+
+def test_print_single_qr_only_and_text_with_qr(client, tmp_path):
+    qr = "https://example.com/q/1"
+    resp = client.post("/print", json={"qr": qr, "tape_mm": 12})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["qr"] == qr
+    assert body["text"] == ""
+    assert body["copies"] == 1
+
+    resp2 = client.post("/print", json={"text": "", "qr": qr, "tape_mm": 12})
+    assert resp2.status_code == 200
+    assert resp2.json()["qr"] == qr
+
+    resp3 = client.post("/print", json={"text": "Bin A", "qr": qr, "tape_mm": 12})
+    assert resp3.status_code == 200
+    assert resp3.json()["text"] == "Bin A"
+    assert resp3.json()["qr"] == qr
+    assert len(list(tmp_path.glob("*.png"))) == 3
+
+
+def test_print_qr_validation(client):
+    assert client.post("/print", json={"text": ""}).status_code == 422
+    assert client.post("/print", json={"qr": ""}).status_code == 422
+    assert client.post("/print", json={"text": "Bin", "qr": ""}).status_code == 422
+    assert client.post("/print", json={"qr": "https://example.com", "labels": ["a"]}).status_code == 422
+    assert client.post("/print", json={"labels": [{"text": ""}]}).status_code == 422
+    assert client.post("/print", json={"qr": "https://example.com/x", "tape_mm": 3.5}).status_code == 400
+
+
+def test_print_batch_with_qr(client, tmp_path):
+    resp = client.post(
+        "/print",
+        json={
+            "tape_mm": 12,
+            "labels": [
+                "Plain",
+                {"qr": "https://example.com/q/only"},
+                {"text": "Bin B", "qr": "https://example.com/q/b", "copies": 2},
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["copies"] == 4
+    assert body["labels"][0]["text"] == "Plain"
+    assert "qr" not in body["labels"][0]
+    assert body["labels"][1]["qr"] == "https://example.com/q/only"
+    assert body["labels"][1]["text"] == ""
+    assert body["labels"][2]["text"] == "Bin B"
+    assert body["labels"][2]["qr"] == "https://example.com/q/b"
+    assert body["labels"][2]["copies"] == 2
+    assert len(list(tmp_path.glob("*.png"))) == 4
+
+
+def test_preview_post_and_get_with_qr(client, tmp_path):
+    qr = "https://example.com/q/preview"
+    r1 = client.post("/preview", json={"qr": qr, "tape_mm": 12})
+    assert r1.status_code == 200
+    assert r1.headers["content-type"] == "image/png"
+    assert r1.content[:8] == b"\x89PNG\r\n\x1a\n"
+    assert r1.headers["X-Label-Size-Px"].endswith("x70")
+
+    r2 = client.get("/preview", params={"text": "Bin A", "qr": qr, "tape_mm": 12})
+    assert r2.status_code == 200
+    assert r2.headers["content-type"] == "image/png"
+    assert r2.content[:8] == b"\x89PNG\r\n\x1a\n"
+    assert list(tmp_path.glob("*.png")) == []
+
+
+def test_mcp_tools_support_qr(client, tmp_path):
+    res = service.print_label(text="Bin A", qr="https://example.com/q/m1", tape_mm=12)
+    assert res["qr"] == "https://example.com/q/m1"
+    assert res["copies"] == 1
+
+    prev = service.preview_label(qr="https://example.com/q/m2", tape_mm=12)
+    assert prev.data[:8] == b"\x89PNG\r\n\x1a\n"
+
+    batch_legacy = service.print_labels(texts=["One", "Two"], tape_mm=12)
+    assert batch_legacy["copies"] == 2
+
+    batch_items = service.print_labels(
+        items=[
+            {"text": "A", "qr": "https://example.com/q/a"},
+            {"qr": "https://example.com/q/b", "copies": 2},
+        ],
+        tape_mm=12,
+    )
+    assert batch_items["copies"] == 3
+    assert batch_items["labels"][0]["qr"] == "https://example.com/q/a"
+    assert batch_items["labels"][1]["qr"] == "https://example.com/q/b"
+    assert len(list(tmp_path.glob("*.png"))) == 6
+
+    err = service.print_labels(texts=["x"], items=[{"text": "y"}])
+    assert "error" in err
+    err2 = service.print_labels()
+    assert "error" in err2

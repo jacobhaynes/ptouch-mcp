@@ -103,3 +103,63 @@ def test_font_manifest_aliases_and_swatch(tmp_path):
         "Garage Bolts", 12, P710, font_dir=tmp_path, default_font=str(font_file), cache_dir=cache_dir
     )
     assert swatch_png[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_qr_only_and_text_with_qr():
+    from ptouch_mcp.labels import LEAD_IN_PX, render_qr
+
+    payload = "https://example.com/item/12345"
+    qr_only = build("", 12, P710, qr=payload)
+    assert qr_only.image.height == 70
+    assert set(qr_only.image.get_flattened_data()) == {0, 255}
+    raw_qr = render_qr(payload, 70, x_scale=1)
+    assert qr_only.image.width == raw_qr.width + 2 * LEAD_IN_PX
+
+    with_text = build("Bin A", 12, P710, qr=payload)
+    text_only = build("Bin A", 12, P710)
+    assert with_text.image.height == 70
+    assert with_text.image.width > qr_only.image.width
+    assert with_text.image.width > text_only.image.width
+    assert with_text.png()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_qr_x_scale_2_keeps_exact_geometric_square():
+    from ptouch_mcp.labels import LEAD_IN_PX, render_qr
+
+    payload = "https://example.com/q/abc"
+    qr_1x = render_qr(payload, 70, x_scale=1)
+    qr_2x = render_qr(payload, 70, x_scale=2)
+    assert qr_2x.width == qr_1x.width * 2
+    assert qr_2x.height == qr_1x.height == 70
+    # Crisp 0/255 modules only -- never antialiased.
+    assert set(qr_2x.get_flattened_data()) == {0, 255}
+
+    # Physical mm width of the QR-only label (minus 2x scaled padding) matches 1x.
+    b1 = build("", 12, P710, qr=payload, x_scale=1)
+    b2 = build("", 12, P710, qr=payload, x_scale=2)
+    assert b2.image.width == qr_2x.width + 2 * (LEAD_IN_PX * 2)
+    assert b2.size_mm[0] == pytest.approx(b1.size_mm[0], abs=0.01)
+
+
+def test_qr_too_dense_raises_label_error():
+    with pytest.raises(LabelError, match="too dense"):
+        build("", 3.5, P710, qr="https://example.com/a/very/long/payload")
+
+
+def test_qr_falls_back_to_error_level_l_on_narrow_tape():
+    import segno
+    from ptouch_mcp.labels import EDGE_GUARD_PX, render_qr
+
+    payload = "https://example.com/" + "aB" * 80
+    m_rows = len(list(segno.make(payload, error="m", micro=False).matrix_iter(scale=1, border=1)))
+    l_rows = len(list(segno.make(payload, error="l", micro=False).matrix_iter(scale=1, border=1)))
+    assert m_rows > l_rows
+    height = l_rows + 2 * EDGE_GUARD_PX
+    img = render_qr(payload, height, x_scale=1)
+    assert img.width == l_rows
+    assert set(img.get_flattened_data()) == {0, 255}
+
+
+def test_rejects_empty_qr_string():
+    with pytest.raises(LabelError, match="qr data is empty"):
+        build("Hello", 12, P710, qr="   ")
